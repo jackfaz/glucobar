@@ -58,7 +58,8 @@ GUIDA = """Come si usa
 
 6. Scheda "Cerca": scrivi una parola (es. brown_hair) e vedi dove compare in tutti i file,
    anche scritta in altri modi. "Togli dove si può…" propone di togliere tag dai testi,
-   elementi dagli elenchi, condizioni, e le funzioni con quel nome insieme ai loro usi;
+   elementi dagli elenchi, condizioni, e le funzioni con quel nome insieme ai loro usi,
+   solo nelle categorie spuntate in "Togli da" (le funzioni restano, se non le spunti);
    quello che non si può togliere senza rompere il programma resta da sistemare a mano.
    Per cercare basta il Nuovo: il Vecchio può restare vuoto.
 
@@ -195,10 +196,24 @@ class Finestra:
         self.b_togli = ttk.Button(riga_cerca, text="Togli dove si può…", command=self.togli,
                                   state="disabled")
         self.b_togli.pack(side="right")
+        riga_scelte = ttk.Frame(scheda_cerca)
+        riga_scelte.pack(fill="x")
+        ttk.Label(riga_scelte, text="Togli da:").pack(side="left")
+        self.var_categorie = {}
+        brevi = {"tag": "tag nei testi", "elenco": "elenchi e dizionari",
+                 "controllo": "controlli (if, chiamate)", "funzione": "funzioni con quel nome",
+                 "commento": "commenti"}
+        for chiave, testo in brevi.items():
+            var = tk.BooleanVar(value=chiave != "funzione")   # le funzioni restano, se non dici
+            self.var_categorie[chiave] = var
+            ttk.Checkbutton(riga_scelte, text=testo, variable=var,
+                            command=self._riempi_risultati).pack(side="left", padx=(6, 0))
         ttk.Label(scheda_cerca, foreground="#777", wraplength=700, justify="left",
                   text="Trova la parola anche scritta in altri modi (brown_hair = Brown hair = "
                        "BROWN-HAIR = brownHair) nei file nuovi e nel progetto. \"Togli\" propone "
-                       "solo i cambi che non rompono il programma: vedi l'elenco prima di salvare."
+                       "solo i cambi che non rompono il programma, nelle categorie spuntate sopra "
+                       "(per smettere di controllare una parola ma tenere le funzioni, lascia "
+                       "\"funzioni con quel nome\" senza spunta). Vedi l'elenco prima di salvare."
                   ).pack(fill="x")
         self.risultati = self._albero(scheda_cerca, ("dove", "cosa", "trovato", "proposta"),
                                       (("#0", "", 0), ("dove", "Dove", 200), ("cosa", "Che cos'è", 90),
@@ -878,7 +893,8 @@ class Finestra:
             for b in (self.b_confronta, self.b_esegui_n, self.b_esegui_v, self.b_cerca):
                 stato(b, True)
         if self.lavoro is None:
-            stato(self.b_togli, any(o.cambi for o in self.occorrenze))
+            stato(self.b_togli, any(o.cambi for o in cp.scelte(self.occorrenze,
+                                                                self.categorie_scelte())))
         if v is not None and v.stato == "rimossa":
             self.b_tutta_nuovo.configure(text="Rimetti nel nuovo  →")
         else:
@@ -981,21 +997,33 @@ class Finestra:
                 dopo()
         self._in_sottofondo("Ricerca", lambda av: cp.cerca(indice, parola, commenti, av), fine)
 
+    def categorie_scelte(self):
+        return {c for c, var in self.var_categorie.items() if var.get()}
+
     def _riempi_risultati(self):
         self.risultati.delete(*self.risultati.get_children())
+        scelti = {id(o) for o in cp.scelte(self.occorrenze, self.categorie_scelte())}
         for i, o in enumerate(self.occorrenze):
-            tag = o.certezza if o.cambi else "guardare"
+            proposta = o.proposta
+            if not o.cambi:
+                tag = "guardare"
+            elif id(o) in scelti:
+                tag = o.certezza
+            else:
+                tag = "guardare"
+                proposta = f"non toccato ({cp.CATEGORIE.get(o.categoria, o.categoria)} senza spunta)"
             dove = f"{cp.relativo(o.mod.percorso)}:{o.riga}"
             cosa = o.tipo + (f" in {o.dentro}" if o.dentro and o.tipo not in
                              ("funzione", "classe", "metodo", "costante") else "")
             self.risultati.insert("", "end", iid=str(i), tags=(tag,),
-                                  values=(dove, cosa, o.trovato, o.proposta))
-        con_cambi = sum(1 for o in self.occorrenze if o.cambi)
-        self.schede.tab(2, text=f"Cerca ({len(self.occorrenze)})")
-        self.var_stato.set(f"'{self.var_parola.get().strip()}': trovata in {len(self.occorrenze)} "
-                           f"punti, {con_cambi} che posso togliere senza rompere il programma, "
-                           f"{len(self.occorrenze) - con_cambi} da guardare.")
-        self.schede.select(2)
+                                  values=(dove, cosa, o.trovato, proposta))
+        da_togliere = sum(1 for o in self.occorrenze if o.cambi and id(o) in scelti)
+        self.schede.tab(2, text=f"Cerca ({len(self.occorrenze)})" if self.occorrenze else "Cerca")
+        if self.occorrenze:
+            self.var_stato.set(f"'{self.var_parola.get().strip()}': trovata in "
+                               f"{len(self.occorrenze)} punti; con le scelte di \"Togli da\" ne "
+                               f"toglierei {da_togliere}, gli altri restano come sono.")
+            self.schede.select(2)
         self._aggiorna_pulsanti()
 
     def _apri_risultato(self, _evento=None):
@@ -1008,10 +1036,10 @@ class Finestra:
     def togli(self):
         if not self.occorrenze or self.lavoro is not None:
             return
-        piano = cp.piano_togli(self.occorrenze, self.parola_cercata)
+        piano = cp.piano_togli(self.occorrenze, self.parola_cercata, self.categorie_scelte())
         if not piano.cambi:
-            messagebox.showinfo("Togli", "Non c'è niente che posso togliere da solo: guarda "
-                                         "l'elenco e sistema a mano.")
+            messagebox.showinfo("Togli", "Con le scelte di \"Togli da\" non c'è niente che posso "
+                                         "togliere da solo: cambia le spunte o sistema a mano.")
             return
         finestra = self._anteprima(piano, rifai_ricerca=True)
         return finestra

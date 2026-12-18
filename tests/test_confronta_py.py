@@ -1074,6 +1074,39 @@ class CercaETogliTest(unittest.TestCase):
                   if p.gravita == confronta_py.ERRORE]
         self.assertEqual(errori, [])
 
+    def test_togliere_il_controllo_ma_tenere_le_funzioni(self):
+        _, occorrenze = self.cerca()
+        piano = confronta_py.piano_togli(occorrenze, "Brown_hair", {"tag", "elenco", "controllo"})
+        confronta_py.applica_piano(piano)
+        filtri, config = self.leggi("filtri.py"), self.leggi("config.py")
+        self.assertIn("def ban_brown_hair(tags):", filtri)          # la funzione resta
+        self.assertIn("FILTRI = [ban_red_hair]", filtri)              # ma non è più usata
+        self.assertIn('if "red_hair" in tags:', filtri)
+        self.assertIn("from filtri import ban_brown_hair, scarta", self.leggi("main.py"))
+        self.assertIn('PROMPT = "1girl, smile"', config)
+        self.assertNotIn('"brown_hair",', config)
+        indice = confronta_py.indicizza_cartella(self.dir)
+        self.assertEqual([p.messaggio for m in indice.values()
+                          for p in confronta_py.controlla_modulo(m, indice)], [])
+        sys.path.insert(0, self.dir)
+        try:
+            for nome in ("config", "filtri", "main"):
+                sys.modules.pop(nome, None)
+            import main
+            self.assertEqual(main.genera(["brown_hair"]), "ok")
+            self.assertIsNone(main.genera(["red_hair"]))
+        finally:
+            sys.path.remove(self.dir)
+            for nome in ("config", "filtri", "main"):
+                sys.modules.pop(nome, None)
+
+    def test_solo_i_tag(self):
+        _, occorrenze = self.cerca()
+        confronta_py.applica_piano(confronta_py.piano_togli(occorrenze, "Brown_hair", {"tag"}))
+        self.assertIn('PROMPT = "1girl, smile"', self.leggi("config.py"))
+        self.assertIn('"brown_hair",', self.leggi("config.py"))      # l'elenco non si tocca
+        self.assertEqual(self.leggi("filtri.py"), self.FILE["filtri.py"])
+
     def test_tag_con_peso_e_tag_simili(self):
         _, occorrenze = self.cerca()
         tag = {o.trovato: o.certezza for o in occorrenze if o.tipo == "tag"}

@@ -2726,10 +2726,21 @@ class Occorrenza:
     proposta: str       # cosa farei, in parole
     cambi: list = field(default_factory=list)   # vuoto = da guardare o sistemare a mano
     certezza: str = PROBABILE
+    categoria: str = "altro"   # tag, elenco, controllo, funzione, commento, altro
+    padre: object = field(default=None, repr=False, compare=False)   # la definizione tolta
 
     @property
     def testo_riga(self):
         return self.mod.righe[self.riga - 1] if 0 < self.riga <= len(self.mod.righe) else ""
+
+
+CATEGORIE = {
+    "tag": "tag nei testi",
+    "elenco": "elementi di elenchi e dizionari",
+    "controllo": "controlli (condizioni if e chiamate da sole)",
+    "funzione": "funzioni, classi e costanti con quel nome",
+    "commento": "commenti",
+}
 
 
 def schema_parola(parola):
@@ -2788,6 +2799,7 @@ def cambio_togli_istruzione(mod, stmt, descrizione, certezza, da_riga=None):
         return None
     c = Cambio(mod.percorso, inizio, 0, stmt.end_lineno, len(mod.righe[stmt.end_lineno - 1]),
                RIGA_TOLTA, descrizione, certezza)
+    c.descrizione_base = descrizione
     c.lista = lista_che_contiene(stmt)
     c.rientro = re.match(r"\s*", mod.righe[stmt.lineno - 1]).group()
     return c
@@ -2835,20 +2847,20 @@ def condizione_che_contiene(nodo):
 
 def azione_per(mod, nodo, cosa, schema):
     """Cosa fare di un nodo (un testo o un nome) per toglierlo senza rompere il codice.
-    Restituisce (cambi, proposta, certezza)."""
+    Restituisce (cambi, proposta, certezza, categoria)."""
     padre = getattr(nodo, "_padre", None)
     if isinstance(padre, (ast.List, ast.Tuple, ast.Set)) and any(e is nodo for e in padre.elts):
         i = next(i for i, e in enumerate(padre.elts) if e is nodo)
         c = cambio_togli_elemento(mod, padre, i, f"togli {cosa} dall'elenco", PROBABILE)
         if c is not None:
-            return [c], "tolgo l'elemento dall'elenco", PROBABILE
+            return [c], "tolgo l'elemento dall'elenco", PROBABILE, "elenco"
     if isinstance(padre, ast.Dict):
         for i, (k, v) in enumerate(zip(padre.keys, padre.values)):
             if k is nodo or v is nodo:
                 c = cambio_togli_elemento(mod, padre, i, f"togli {cosa} dal dizionario",
                                           PROBABILE if k is nodo else INCERTO)
                 if c is not None:
-                    return [c], "tolgo la coppia chiave: valore", c.certezza
+                    return [c], "tolgo la coppia chiave: valore", c.certezza, "elenco"
     se, operando = condizione_che_contiene(nodo)
     if se is not None:
         if operando is not None:
@@ -2862,21 +2874,21 @@ def azione_per(mod, nodo, cosa, schema):
                 else:
                     c = cambio_tra(mod, fine_di(mod, boolop.values[i - 1]), fine_di(mod, parte), "",
                                    f"togli {cosa} dalla condizione", PROBABILE)
-                return [c], "tolgo solo questo pezzo della condizione (and/or)", PROBABILE
+                return [c], "tolgo solo questo pezzo della condizione (and/or)", PROBABILE, "controllo"
         if se.orelse:
-            return [], "è la condizione di un if con else/elif: va sistemato a mano", INCERTO
+            return [], "è la condizione di un if con else/elif: va sistemato a mano", INCERTO, "controllo"
         certezza = PROBABILE if not [n for n in ast.walk(se.test) if isinstance(n, ast.Constant)
                                      and isinstance(n.value, str)
                                      and not schema.search(n.value)] else INCERTO
         c = cambio_togli_istruzione(mod, se, f"togli l'if con {cosa}", certezza)
         if c is not None:
-            return [c], "tolgo tutto l'if (la condizione e quello che fa)", certezza
+            return [c], "tolgo tutto l'if (la condizione e quello che fa)", certezza, "controllo"
     if isinstance(padre, ast.Call) and padre.func is nodo:   # chiamata
         istruzione = getattr(padre, "_padre", None)
         if isinstance(istruzione, ast.Expr):
             c = cambio_togli_istruzione(mod, istruzione, f"togli la chiamata a {cosa}", PROBABILE)
             if c is not None:
-                return [c], "tolgo la chiamata (il suo risultato non è usato)", PROBABILE
+                return [c], "tolgo la chiamata (il suo risultato non è usato)", PROBABILE, "controllo"
         sopra = getattr(padre, "_padre", None)
         if isinstance(sopra, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
                 and padre in sopra.decorator_list:
@@ -2887,8 +2899,8 @@ def azione_per(mod, nodo, cosa, schema):
         c = cambio_togli_istruzione(mod, nodo, f"togli il decoratore {cosa}", PROBABILE)
         if c is not None:
             c.lista = None
-            return [c], "tolgo il decoratore", PROBABILE
-    return [], "", INCERTO
+            return [c], "tolgo il decoratore", PROBABILE, "controllo"
+    return [], "", INCERTO, "altro"
 
 
 def cambio_togli_tag(mod, costante, schema):
@@ -2930,24 +2942,26 @@ def cerca(indice, parola, commenti=True, avanzamento=None):
     # una funzione o costante tolta: i suoi usi negli altri file
     for (percorso, nome), occ in list(tolte.items()):
         risultati += usi_da_togliere(indice, occ, schema)
-    # i punti dentro una funzione che viene tolta per intero non servono più
-    spazi = [(o.mod.percorso, o.cambi[0].riga, o.cambi[0].riga_fine) for o in risultati
-             if o.tipo in ("funzione", "classe", "metodo", "costante") and o.cambi
-             and o.certezza != INCERTO]
+    # i punti dentro una funzione che si può togliere: se la si toglie, spariscono con lei
+    definizioni = [o for o in risultati if o.tipo in ("funzione", "classe", "metodo", "costante")
+                   and o.cambi and o.padre is None]
     finali, visti = [], set()
     for o in risultati:
         chiave = (os.path.normcase(o.mod.percorso), o.riga, o.colonna, o.tipo)
         if chiave in visti:
             continue
         visti.add(chiave)
-        if o.tipo not in ("funzione", "classe", "metodo", "costante") and any(
-                p == o.mod.percorso and da <= o.riga <= a for p, da, a in spazi):
-            continue
+        if o not in definizioni:
+            for d in definizioni:
+                c = d.cambi[0]
+                if d.mod.percorso == o.mod.percorso and c.riga <= o.riga <= c.riga_fine:
+                    o.contenitore = d
+                    o.proposta += f" (se togli '{d.trovato}', sparisce con lei)"
+                    break
         finali.append(o)
     gestiti = {(os.path.normcase(o.mod.percorso), o.riga) for o in finali if o.cambi}
     finali = [o for o in finali if not (o.tipo == "nome" and
                                         (os.path.normcase(o.mod.percorso), o.riga) in gestiti)]
-    riempi_pass(finali)
     finali.sort(key=lambda o: (os.path.normcase(o.mod.percorso), o.riga, o.colonna))
     return finali
 
@@ -3018,7 +3032,7 @@ def cerca_nel_modulo(indice, mod, schema, commenti, tolte):
                            "togli il commento in fondo alla riga", INCERTO)
                 proposta = "tolgo il commento in fondo alla riga"
             risultati.append(Occorrenza(trovato=g.string.strip(), tipo="commento", proposta=proposta,
-                                        cambi=[c], certezza=INCERTO, **base))
+                                        cambi=[c], certezza=INCERTO, categoria="commento", **base))
             continue
         if g.type in tipi_testo:
             costante = costanti.get((riga, colonna))
@@ -3032,9 +3046,10 @@ def cerca_nel_modulo(indice, mod, schema, commenti, tolte):
                 c, elenco, certezza = tag
                 risultati.append(Occorrenza(trovato=elenco, tipo="tag", certezza=certezza,
                                             proposta="tolgo solo questo tag dal testo",
-                                            cambi=[c], **base))
+                                            cambi=[c], categoria="tag", **base))
                 continue
-            cambi, proposta, certezza = azione_per(mod, costante, repr(costante.value), schema)
+            cambi, proposta, certezza, categoria = azione_per(mod, costante, repr(costante.value),
+                                                              schema)
             if cambi and normalizza_tag(costante.value).replace(" ", "") != \
                     normalizza_tag(trovato.group()).replace(" ", ""):
                 certezza = INCERTO   # il testo dice anche altro
@@ -3043,7 +3058,7 @@ def cerca_nel_modulo(indice, mod, schema, commenti, tolte):
             risultati.append(Occorrenza(trovato=costante.value if len(costante.value) < 60
                                         else costante.value[:57] + "...", tipo="testo",
                                         proposta=proposta or "da guardare: non so toglierlo da solo",
-                                        cambi=cambi, certezza=certezza, **base))
+                                        cambi=cambi, certezza=certezza, categoria=categoria, **base))
             continue
         # un nome: una funzione, classe o costante da togliere per intero?
         f = definizioni.get((riga, colonna))
@@ -3082,8 +3097,9 @@ def occorrenza_definizione(mod, f, base):
                 "metodo": "tolgo il metodo", "costante": "tolgo la costante"}[tipo]
     if c is None:
         return Occorrenza(trovato=f.nome, tipo=tipo, proposta="da togliere a mano", certezza=INCERTO,
-                          **base)
-    return Occorrenza(trovato=f.nome, tipo=tipo, proposta=proposta, cambi=[c], **base)
+                          categoria="funzione", **base)
+    return Occorrenza(trovato=f.nome, tipo=tipo, proposta=proposta, cambi=[c], categoria="funzione",
+                      **base)
 
 
 def usi_da_togliere(indice, occ, schema):
@@ -3106,13 +3122,15 @@ def usi_da_togliere(indice, occ, schema):
             c = cambio_togli_import(r.mod, r.nodo, f.nome_breve)
             voci.append(("import", Occorrenza(tipo="uso", proposta=f"tolgo '{f.nome_breve}' "
                                               f"dall'import", cambi=[c] if c else [],
-                                              certezza=PROBABILE, **base)))
+                                              certezza=PROBABILE, categoria="funzione", padre=occ,
+                                              **base)))
             continue
         if r.tipo == "testo":
             voci.append(("altro", Occorrenza(tipo="uso", proposta="il nome in un testo (es. "
-                                             "mock.patch): da guardare", certezza=INCERTO, **base)))
+                                             "mock.patch): da guardare", certezza=INCERTO, padre=occ,
+                                             **base)))
             continue
-        cambi, proposta, certezza = azione_per(r.mod, r.nodo, f.nome_breve, schema)
+        cambi, proposta, certezza, categoria = azione_per(r.mod, r.nodo, f.nome_breve, schema)
         if r.certezza == INCERTO:
             certezza = INCERTO
             for c in cambi:
@@ -3123,7 +3141,8 @@ def usi_da_togliere(indice, occ, schema):
         elif not cambi:
             proposta = "forse è un'altra cosa con lo stesso nome: da guardare"
         voci.append(("uso", Occorrenza(tipo="uso", proposta=proposta, cambi=cambi,
-                                       certezza=certezza, **base)))
+                                       certezza=certezza, categoria=categoria if cambi else "funzione",
+                                       padre=occ, **base)))
     risultati = []
     for genere, o in voci:
         if genere == "import" and os.path.normcase(o.mod.percorso) in bloccati:
@@ -3159,9 +3178,29 @@ def cambio_togli_import(mod, stmt, nome):
                       f"togli {nome} dall'import", PROBABILE)
 
 
-def piano_togli(occorrenze, parola):
-    """Il piano con tutti i cambi proposti, da guardare e scegliere prima di applicarlo."""
+def scelte(occorrenze, categorie=None):
+    """Le occorrenze da togliere: quelle delle categorie scelte, più gli usi delle funzioni che
+    vengono tolte (senza di loro il programma si romperebbe)."""
+    categorie = set(CATEGORIE) if categorie is None else set(categorie)
+    tolte_def = {id(o) for o in occorrenze if o.categoria == "funzione" and o.padre is None
+                 and "funzione" in categorie}
+    return [o for o in occorrenze
+            if id(getattr(o, "contenitore", None)) not in tolte_def   # sparisce con la funzione
+            and (o.categoria in categorie
+                 and (o.padre is None or o.categoria != "funzione" or id(o.padre) in tolte_def)
+                 or o.padre is not None and id(o.padre) in tolte_def)]
+
+
+def piano_togli(occorrenze, parola, categorie=None):
+    """Il piano con i cambi proposti per le categorie scelte (tag, elenco, controllo, funzione,
+    commento), da guardare e scegliere prima di applicarlo."""
     piano = Piano(f"Togli '{parola}'")
+    occorrenze = scelte(occorrenze, categorie)
+    for o in occorrenze:   # "pass" solo se si svuota davvero un blocco con queste scelte
+        for c in o.cambi:
+            if hasattr(c, "descrizione_base"):
+                c.testo, c.descrizione = RIGA_TOLTA, c.descrizione_base
+    riempi_pass(occorrenze)
     for o in occorrenze:
         if o.cambi:
             for c in o.cambi:

@@ -952,5 +952,134 @@ class DischiDiversiTest(unittest.TestCase):
             shutil.rmtree(cartella)
 
 
+class CercaETogliTest(unittest.TestCase):
+    FILE = {
+        "config.py": textwrap.dedent("""\
+            TAG_VIETATI = [
+                "red_hair",
+                "brown_hair",
+            ]
+            COLORI = {"brown_hair": "marrone", "red_hair": "rosso"}
+            PROMPT = "brown_hair, 1girl, (Brown Hair:1.2), smile"
+            MISTO = "1girl, light_brown_hair"
+            SOLO = {"brown_hair"}
+            """),
+        "filtri.py": textwrap.dedent("""\
+            from config import TAG_VIETATI
+
+
+            def ban_brown_hair(tags):
+                return "brown_hair" in tags
+
+
+            def ban_red_hair(tags):
+                return "red_hair" in tags
+
+
+            FILTRI = [ban_red_hair, ban_brown_hair]
+
+
+            def scarta(tags):
+                if "BrownHair" in tags or "red_hair" in tags:
+                    return True
+                if "brown-hair" in tags:
+                    print("marroni")
+                return any(f(tags) for f in FILTRI) or any(t in TAG_VIETATI for t in tags)
+
+
+            def solo_chiamata():
+                ban_brown_hair([])
+            """),
+        "main.py": textwrap.dedent("""\
+            from filtri import ban_brown_hair, scarta
+
+
+            def genera(tags):
+                return None if scarta(tags) else "ok"
+            """),
+    }
+
+    def setUp(self):
+        self.cartella = tempfile.TemporaryDirectory()
+        self.dir = self.cartella.name
+        for nome, testo in self.FILE.items():
+            with open(os.path.join(self.dir, nome), "w", encoding="utf-8") as f:
+                f.write(testo)
+
+    def tearDown(self):
+        self.cartella.cleanup()
+
+    def leggi(self, nome):
+        with open(os.path.join(self.dir, nome), encoding="utf-8") as f:
+            return f.read()
+
+    def cerca(self, parola="Brown_hair"):
+        indice = confronta_py.indicizza_cartella(self.dir)
+        return indice, confronta_py.cerca(indice, parola)
+
+    def test_schema(self):
+        schema = confronta_py.schema_parola("Brown_hair")
+        for testo in ("brown_hair", "Brown hair", "BROWN-HAIR", "brownHair", "light_brown_hair"):
+            self.assertTrue(schema.search(testo), testo)
+        self.assertFalse(schema.search("brown_eyes"))
+
+    def test_toglie_senza_rompere(self):
+        indice, occorrenze = self.cerca()
+        piano = confronta_py.piano_togli(occorrenze, "Brown_hair")
+        confronta_py.applica_piano(piano)
+        config, filtri = self.leggi("config.py"), self.leggi("filtri.py")
+        self.assertIn('TAG_VIETATI = [\n    "red_hair",\n]', config)
+        self.assertIn('COLORI = {"red_hair": "rosso"}', config)
+        self.assertIn('PROMPT = "1girl, smile"', config)
+        self.assertIn('MISTO = "1girl, light_brown_hair"', config)   # incerto: non toccato
+        self.assertIn("SOLO = set()", config)
+        self.assertNotIn("def ban_brown_hair", filtri)
+        self.assertIn("FILTRI = [ban_red_hair]", filtri)
+        self.assertIn('if "red_hair" in tags:', filtri)
+        self.assertNotIn('print("marroni")', filtri)
+        self.assertIn("def solo_chiamata():\n    pass", filtri)
+        self.assertIn("from filtri import scarta", self.leggi("main.py"))
+        indice = confronta_py.indicizza_cartella(self.dir)
+        self.assertEqual([p.messaggio for m in indice.values()
+                          for p in confronta_py.controlla_modulo(m, indice)], [])
+        spazio = {}
+        sys.path.insert(0, self.dir)
+        try:
+            for nome in ("config", "filtri", "main"):
+                sys.modules.pop(nome, None)
+            import main
+            self.assertEqual(main.genera(["brown_hair"]), "ok")
+            self.assertIsNone(main.genera(["red_hair"]))
+        finally:
+            sys.path.remove(self.dir)
+            for nome in ("config", "filtri", "main"):
+                sys.modules.pop(nome, None)
+        del spazio
+        rimasti = confronta_py.cerca(indice, "brown_hair")
+        self.assertEqual([o.trovato for o in rimasti], ["light_brown_hair"])
+
+    def test_funzione_ancora_usata_non_viene_tolta(self):
+        with open(os.path.join(self.dir, "altro.py"), "w", encoding="utf-8") as f:
+            f.write("from filtri import ban_brown_hair\n\nRISULTATO = ban_brown_hair(['x'])\n")
+        indice, occorrenze = self.cerca()
+        definizione = next(o for o in occorrenze if o.tipo == "funzione")
+        self.assertEqual(definizione.certezza, confronta_py.INCERTO)
+        self.assertIn("da sistemare a mano", definizione.proposta)
+        uso = next(o for o in occorrenze if o.mod.nome == "altro" and o.riga == 3)
+        self.assertEqual(uso.cambi, [])
+        confronta_py.applica_piano(confronta_py.piano_togli(occorrenze, "Brown_hair"))
+        self.assertIn("def ban_brown_hair", self.leggi("filtri.py"))
+        indice = confronta_py.indicizza_cartella(self.dir)
+        errori = [p.messaggio for m in indice.values() for p in confronta_py.controlla_modulo(m, indice)
+                  if p.gravita == confronta_py.ERRORE]
+        self.assertEqual(errori, [])
+
+    def test_tag_con_peso_e_tag_simili(self):
+        _, occorrenze = self.cerca()
+        tag = {o.trovato: o.certezza for o in occorrenze if o.tipo == "tag"}
+        self.assertEqual(tag["brown_hair, (Brown Hair:1.2)"], confronta_py.PROBABILE)
+        self.assertEqual(tag["light_brown_hair"], confronta_py.INCERTO)
+
+
 if __name__ == "__main__":
     unittest.main()

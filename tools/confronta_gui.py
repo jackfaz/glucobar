@@ -56,7 +56,13 @@ GUIDA = """Come si usa
    punti e scegli quali cambiare. Copiando una funzione, se usa altre funzioni, costanti
    o import che mancano, puoi copiarli insieme.
 
-6. In basso puoi eseguire il programma (es. python main.py): se si ferma con un errore,
+6. Scheda "Cerca": scrivi una parola (es. brown_hair) e vedi dove compare in tutti i file,
+   anche scritta in altri modi. "Togli dove si può…" propone di togliere tag dai testi,
+   elementi dagli elenchi, condizioni, e le funzioni con quel nome insieme ai loro usi;
+   quello che non si può togliere senza rompere il programma resta da sistemare a mano.
+   Per cercare basta il Nuovo: il Vecchio può restare vuoto.
+
+7. In basso puoi eseguire il programma (es. python main.py): se si ferma con un errore,
    doppio clic sulla riga dell'errore per vedere quella funzione e cosa è cambiato.
 """
 
@@ -171,6 +177,42 @@ class Finestra:
                                       ("dove", "Dove", 280), ("messaggio", "Problema", 600)))
         self.problemi.master.pack(fill="both", expand=True)
         self.schede.add(scheda_problemi, text="Problemi")
+
+        # scheda Cerca: una parola in tutti i file, e toglierla dove si può senza rompere
+        scheda_cerca = ttk.Frame(self.schede)
+        riga_cerca = ttk.Frame(scheda_cerca)
+        riga_cerca.pack(fill="x", pady=(4, 2))
+        ttk.Label(riga_cerca, text="Parola:").pack(side="left")
+        self.var_parola = tk.StringVar()
+        campo = ttk.Entry(riga_cerca, textvariable=self.var_parola, width=28)
+        campo.pack(side="left", padx=4)
+        campo.bind("<Return>", lambda e: self.cerca())
+        self.b_cerca = ttk.Button(riga_cerca, text="Cerca", command=self.cerca)
+        self.b_cerca.pack(side="left")
+        self.var_commenti = tk.BooleanVar(value=True)
+        ttk.Checkbutton(riga_cerca, text="anche nei commenti",
+                        variable=self.var_commenti).pack(side="left", padx=8)
+        self.b_togli = ttk.Button(riga_cerca, text="Togli dove si può…", command=self.togli,
+                                  state="disabled")
+        self.b_togli.pack(side="right")
+        ttk.Label(scheda_cerca, foreground="#777", wraplength=700, justify="left",
+                  text="Trova la parola anche scritta in altri modi (brown_hair = Brown hair = "
+                       "BROWN-HAIR = brownHair) nei file nuovi e nel progetto. \"Togli\" propone "
+                       "solo i cambi che non rompono il programma: vedi l'elenco prima di salvare."
+                  ).pack(fill="x")
+        self.risultati = self._albero(scheda_cerca, ("dove", "cosa", "trovato", "proposta"),
+                                      (("#0", "", 0), ("dove", "Dove", 200), ("cosa", "Che cos'è", 90),
+                                       ("trovato", "Trovato", 170),
+                                       ("proposta", "Cosa farei", 420)))
+        self.risultati.column("proposta", stretch=True)
+        self.risultati.master.pack(fill="both", expand=True)
+        for certezza, colore in COLORI_CERTEZZA.items():
+            self.risultati.tag_configure(certezza, foreground=colore)
+        self.risultati.tag_configure("guardare", foreground="#777")
+        self.risultati.bind("<Double-1>", self._apri_risultato)
+        self.risultati.bind("<Return>", self._apri_risultato)
+        self.schede.add(scheda_cerca, text="Cerca")
+        self.occorrenze = []
         self.problemi.bind("<Double-1>", self._apri_problema)
         self.problemi.bind("<Return>", self._apri_problema)
         for gravita, colore in COLORI_GRAVITA.items():
@@ -378,8 +420,9 @@ class Finestra:
         if self.lavoro is not None:
             return
         vecchi, nuovi = self._percorsi(self.var_vecchio), self._percorsi(self.var_nuovo)
-        if not vecchi or not nuovi:
-            messagebox.showinfo("Confronta", "Scegli prima il vecchio e il nuovo.")
+        if not nuovi:
+            messagebox.showinfo("Confronta", "Scegli prima il nuovo (e il vecchio, se vuoi "
+                                             "confrontarli; per cercare una parola basta il nuovo).")
             return
         for p in vecchi + nuovi:
             if not os.path.exists(p):
@@ -423,7 +466,7 @@ class Finestra:
                 dopo()
         self._in_sottofondo("Confronto", calcola, fine)
 
-    def aggiorna(self, percorsi, poi=None, messaggio=None):
+    def aggiorna(self, percorsi, poi=None, messaggio=None, dopo=None):
         """Dopo una modifica: rilegge solo i file cambiati (e ricontrolla chi li importa)."""
         if self.rapporto is None:
             self.confronta(mantieni=True, poi=poi)
@@ -433,6 +476,8 @@ class Finestra:
 
         def fine(nuovo_rapporto):
             self._mostra_rapporto(nuovo_rapporto, prima, poi, None)
+            if dopo:
+                dopo()
             if messaggio:
                 self.var_stato.set(messaggio)
         self._in_sottofondo("Aggiornamento", lambda av: cp.aggiorna_rapporto(rapporto, percorsi, av),
@@ -445,7 +490,7 @@ class Finestra:
         return None
 
     FASI = {"lettura": "Lettura dei file", "controlli": "Controlli", "abbinamento": "Abbinamento",
-            "rilettura": "Rilettura dei file cambiati"}
+            "rilettura": "Rilettura dei file cambiati", "ricerca": "Ricerca"}
 
     def _in_sottofondo(self, titolo, calcola, fine):
         lavoro = {"stato": ("", 0, 0, ""), "risultato": None, "errore": None, "fermare": False,
@@ -511,6 +556,10 @@ class Finestra:
 
     def _mostra_rapporto(self, rapporto, prima, poi, nuovo):
         self.rapporto = rapporto
+        if self.occorrenze:   # le righe sono cambiate: i risultati vecchi non valgono più
+            self.occorrenze = []
+            self.risultati.delete(*self.risultati.get_children())
+            self.schede.tab(2, text="Cerca")
         if not self.var_comando.get().strip():
             radice = rapporto.radice_nuova or (nuovo if nuovo and os.path.isdir(nuovo) else "")
             if radice:
@@ -822,11 +871,14 @@ class Finestra:
             for b in (self.b_blocco_nuovo, self.b_blocco_vecchio, self.b_tutta_nuovo,
                       self.b_tutta_vecchio, self.b_elimina, self.b_mod_nuovo, self.b_mod_vecchio,
                       self.b_annulla, self.b_collegamenti, self.b_rinomina, self.b_adatta,
-                      self.b_abbina, self.b_confronta, self.b_esegui_n, self.b_esegui_v):
+                      self.b_abbina, self.b_confronta, self.b_esegui_n, self.b_esegui_v,
+                      self.b_cerca, self.b_togli):
                 stato(b, False)
         elif self.processo is None:
-            for b in (self.b_confronta, self.b_esegui_n, self.b_esegui_v):
+            for b in (self.b_confronta, self.b_esegui_n, self.b_esegui_v, self.b_cerca):
                 stato(b, True)
+        if self.lavoro is None:
+            stato(self.b_togli, any(o.cambi for o in self.occorrenze))
         if v is not None and v.stato == "rimossa":
             self.b_tutta_nuovo.configure(text="Rimetti nel nuovo  →")
         else:
@@ -909,6 +961,60 @@ class Finestra:
             piano, copiati = risultato
             self._scrivi(a_mod, piano.righe_intere[a_mod.percorso],
                          f"copiato nel {verso}: {', '.join(copiati)}")
+
+    # ------------------------------------------------------------ cercare e togliere una parola
+
+    def cerca(self, dopo=None):
+        parola = self.var_parola.get().strip()
+        if not parola or self.lavoro is not None:
+            return
+        if self.rapporto is None:   # prima si leggono i file
+            self.confronta(dopo=lambda: self.cerca(dopo))
+            return
+        indice, commenti = self.rapporto.indice, self.var_commenti.get()
+
+        def fine(occorrenze):
+            self.occorrenze = occorrenze
+            self.parola_cercata = parola
+            self._riempi_risultati()
+            if dopo:
+                dopo()
+        self._in_sottofondo("Ricerca", lambda av: cp.cerca(indice, parola, commenti, av), fine)
+
+    def _riempi_risultati(self):
+        self.risultati.delete(*self.risultati.get_children())
+        for i, o in enumerate(self.occorrenze):
+            tag = o.certezza if o.cambi else "guardare"
+            dove = f"{cp.relativo(o.mod.percorso)}:{o.riga}"
+            cosa = o.tipo + (f" in {o.dentro}" if o.dentro and o.tipo not in
+                             ("funzione", "classe", "metodo", "costante") else "")
+            self.risultati.insert("", "end", iid=str(i), tags=(tag,),
+                                  values=(dove, cosa, o.trovato, o.proposta))
+        con_cambi = sum(1 for o in self.occorrenze if o.cambi)
+        self.schede.tab(2, text=f"Cerca ({len(self.occorrenze)})")
+        self.var_stato.set(f"'{self.var_parola.get().strip()}': trovata in {len(self.occorrenze)} "
+                           f"punti, {con_cambi} che posso togliere senza rompere il programma, "
+                           f"{len(self.occorrenze) - con_cambi} da guardare.")
+        self.schede.select(2)
+        self._aggiorna_pulsanti()
+
+    def _apri_risultato(self, _evento=None):
+        scelta = self.risultati.selection()
+        if scelta:
+            o = self.occorrenze[int(scelta[0])]
+            self.vai_a(o.mod.percorso, o.riga)
+            self.schede.select(2)
+
+    def togli(self):
+        if not self.occorrenze or self.lavoro is not None:
+            return
+        piano = cp.piano_togli(self.occorrenze, self.parola_cercata)
+        if not piano.cambi:
+            messagebox.showinfo("Togli", "Non c'è niente che posso togliere da solo: guarda "
+                                         "l'elenco e sistema a mano.")
+            return
+        finestra = self._anteprima(piano, rifai_ricerca=True)
+        return finestra
 
     # ------------------------------------------------------------ modifiche nel progetto
 
@@ -1010,7 +1116,11 @@ class Finestra:
             return
         self._anteprima(piano, poi=(conf.nome, v.nuova.nome))
 
-    def _anteprima(self, piano, poi=None):
+    def _conta_errori(self):
+        return sum(1 for p in self.rapporto.problemi if p.gravita == cp.ERRORE) \
+            if self.rapporto else 0
+
+    def _anteprima(self, piano, poi=None, rifai_ricerca=False):
         """Mostra tutti i cambi, file per file, con una spunta; applica solo quelli spuntati."""
         finestra = tk.Toplevel(self.r)
         finestra.title(piano.titolo)
@@ -1076,7 +1186,19 @@ class Finestra:
                 return
             finestra.destroy()
             self.annulla_pila.append((prima, piano.titolo))
-            self.aggiorna([p for p, _ in prima], poi=poi,
+            errori_prima = self._conta_errori()
+
+            def controllo():
+                nuovi = self._conta_errori() - errori_prima
+                if nuovi > 0 and messagebox.askyesno(
+                        "Attenzione", f"Dopo questa modifica il controllo trova {nuovi} errori "
+                                      f"nuovi (li vedi nella scheda Problemi).\n\nAnnullare la "
+                                      f"modifica e rimettere i file com'erano?"):
+                    self.annulla()
+                    return
+                if rifai_ricerca:
+                    self.cerca()
+            self.aggiorna([p for p, _ in prima], poi=poi, dopo=controllo,
                           messaggio=f"{piano.titolo}: cambiati {len(da_fare)} punti in {len(prima)} "
                                     f"file (copie di sicurezza in .confronta_backup/; Annulla torna "
                                     f"indietro)")

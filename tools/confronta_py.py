@@ -1935,6 +1935,7 @@ class Cambio:
     certezza: str = CERTO
     prima: str = ""
     dopo: str = ""
+    ritocco: bool = False   # togliendo l'ultimo elemento di un elenco: niente ", ]"
 
 
 @dataclass
@@ -2289,12 +2290,18 @@ def membri_basi(mod, nodo_classe, visti=None):
     return risultato
 
 
+RIGA_TOLTA = "\x00riga tolta\x00"
+
+
 def anteprima_cambi(piano):
     """Riempie prima/dopo di ogni cambio, con la riga com'era e come sarà."""
     for c in piano.cambi:
         mod = piano.moduli[c.percorso]
         righe = mod.righe[c.riga - 1:c.riga_fine]
         c.prima = " ⏎ ".join(r.strip() for r in righe)
+        if c.testo == RIGA_TOLTA:
+            c.dopo = "(tolta)" if c.riga == c.riga_fine else f"(tolte {c.riga_fine - c.riga + 1} righe)"
+            continue
         nuove = righe_con_cambi(mod.righe, [c])[c.riga - 1:c.riga - 1 + len(
             (mod.righe[c.riga - 1][:c.colonna] + c.testo).split("\n"))]
         c.dopo = " ⏎ ".join(r.strip() for r in nuove)
@@ -2302,17 +2309,59 @@ def anteprima_cambi(piano):
 
 
 def righe_con_cambi(righe, cambi):
-    """Le righe con i cambi applicati (dal fondo, così le posizioni restano giuste)."""
+    """Le righe con i cambi applicati (dal fondo, così le posizioni restano giuste).
+    Un cambio tutto dentro un altro (es. un elemento dentro una funzione tolta) non serve."""
     righe = list(righe)
+    cambi = sorted(cambi, key=lambda c: ((c.riga, c.colonna), (-c.riga_fine, -c.colonna_fine)))
+    esterni, fine_esterno = [], None
+    for c in cambi:
+        if fine_esterno is not None and (c.riga_fine, c.colonna_fine) <= fine_esterno:
+            continue
+        esterni.append(c)
+        fine_esterno = (c.riga_fine, c.colonna_fine)
     limite = None
-    for c in sorted(cambi, key=lambda c: (c.riga, c.colonna), reverse=True):
+    for c in reversed(esterni):
         if limite is not None and (c.riga_fine, c.colonna_fine) > limite:
             continue   # si sovrappone a un altro cambio: si tiene il primo
         prima = righe[c.riga - 1][:c.colonna]
         dopo = righe[c.riga_fine - 1][c.colonna_fine:]
+        if c.ritocco and re.match(r"\s*[\]\}]", dopo):
+            prima = re.sub(r",\s*$", "", prima)
+        originale = righe[c.riga - 1]
         righe[c.riga - 1:c.riga_fine] = (prima + c.testo + dopo).split("\n")
+        if c.testo == "" and originale.strip() and not righe[c.riga - 1].strip():
+            del righe[c.riga - 1]   # la riga è rimasta vuota: via
         limite = (c.riga, c.colonna)
+    if RIGA_TOLTA in "\n".join(righe):
+        righe = togli_righe_segnate(righe)
     return righe
+
+
+def togli_righe_segnate(righe):
+    """Toglie le righe segnate come tolte e non lascia più righe vuote di quante servono
+    (2 prima di una def in cima al file, 1 dentro una classe o una funzione)."""
+    risultato, segnate = [], []
+    for r in righe:
+        if r == RIGA_TOLTA or r.strip() == RIGA_TOLTA:
+            segnate.append(len(risultato))
+        else:
+            risultato.append(r.replace(RIGA_TOLTA, ""))
+    for posizione in reversed(segnate):
+        inizio = posizione
+        while inizio > 0 and not risultato[inizio - 1].strip():
+            inizio -= 1
+        fine = posizione
+        while fine < len(risultato) and not risultato[fine].strip():
+            fine += 1
+        dopo = risultato[fine] if fine < len(risultato) else ""
+        massimo = 0 if inizio == 0 or fine == len(risultato) else (
+            2 if dopo and not dopo[0].isspace() and re.match(r"(def|class|async|@)", dopo) else 1)
+        if inizio > 0 and fine < len(risultato) and dopo and dopo[0].isspace() \
+                and risultato[inizio - 1].rstrip().endswith(":"):
+            massimo = 0   # subito dopo "class X:" o "def f():"
+        if fine - inizio > massimo:
+            del risultato[inizio + massimo:fine]
+    return risultato
 
 
 def file_del_piano(piano, scelti=None):
@@ -2661,6 +2710,467 @@ def usati_da(indice, mod, f):
             visti.add((r[2].nome, r[1].percorso))
             unici.append(r)
     return unici
+
+
+# ---------------------------------------------------------------- cercare una parola e toglierla
+
+@dataclass
+class Occorrenza:
+    """Un punto in cui compare la parola cercata, e cosa si può fare lì."""
+    mod: object
+    riga: int
+    colonna: int
+    trovato: str        # il testo trovato (es. "light_brown_hair")
+    tipo: str           # funzione, classe, metodo, costante, tag, elenco, condizione, commento, nome…
+    dentro: str         # la funzione o classe che la contiene ("" se fuori)
+    proposta: str       # cosa farei, in parole
+    cambi: list = field(default_factory=list)   # vuoto = da guardare o sistemare a mano
+    certezza: str = PROBABILE
+
+    @property
+    def testo_riga(self):
+        return self.mod.righe[self.riga - 1] if 0 < self.riga <= len(self.mod.righe) else ""
+
+
+def schema_parola(parola):
+    """brown_hair trova anche Brown hair, BROWN-HAIR, brownHair, light_brown_hair."""
+    pezzi = [re.escape(p) for p in re.split(r"[\s_\-]+", parola.strip()) if p]
+    if not pezzi:
+        raise ErroreModifica("scrivi la parola da cercare")
+    return re.compile(r"[\s_\-]?".join(pezzi), re.I)
+
+
+def normalizza_tag(testo):
+    """ "(brown_hair:1.2)" -> "brown hair": senza pesi, parentesi, maiuscole e trattini."""
+    testo = re.sub(r":\s*[\d.]+\s*$", "", testo.strip().strip("()[]{} ").strip())
+    return re.sub(r"[\s_\-]+", " ", testo.strip("()[]{} ")).lower()
+
+
+def lista_che_contiene(nodo):
+    """La lista di istruzioni (body, orelse…) in cui sta l'istruzione, o None."""
+    padre = getattr(nodo, "_padre", None)
+    for campo in ("body", "orelse", "finalbody"):
+        lista = getattr(padre, campo, None)
+        if isinstance(lista, list) and any(x is nodo for x in lista):
+            return lista
+    for h in getattr(padre, "handlers", []) or []:
+        if any(x is nodo for x in h.body):
+            return h.body
+    return None
+
+
+def posizione(mod, riga, col_byte):
+    return riga, colonna_caratteri(mod.righe[riga - 1], col_byte)
+
+
+def inizio_di(mod, nodo):
+    return posizione(mod, nodo.lineno, nodo.col_offset)
+
+
+def fine_di(mod, nodo):
+    return posizione(mod, nodo.end_lineno, nodo.end_col_offset)
+
+
+def cambio_tra(mod, da, a, testo, descrizione, certezza, ritocco=False):
+    return Cambio(mod.percorso, da[0], da[1], a[0], a[1], testo, descrizione, certezza,
+                  ritocco=ritocco)
+
+
+def cambio_togli_istruzione(mod, stmt, descrizione, certezza, da_riga=None):
+    """Toglie le righe di un'istruzione (dalla riga da_riga, es. i decoratori), se occupa righe
+    intere. None se sulla stessa riga c'è altro."""
+    inizio = da_riga or stmt.lineno
+    prima = mod.righe[inizio - 1][:colonna_caratteri(mod.righe[stmt.lineno - 1], stmt.col_offset)] \
+        if inizio == stmt.lineno else ""
+    dopo = mod.righe[stmt.end_lineno - 1][colonna_caratteri(mod.righe[stmt.end_lineno - 1],
+                                                            stmt.end_col_offset):]
+    if prima.strip() or (dopo.strip() and not dopo.strip().startswith("#")):
+        return None
+    c = Cambio(mod.percorso, inizio, 0, stmt.end_lineno, len(mod.righe[stmt.end_lineno - 1]),
+               RIGA_TOLTA, descrizione, certezza)
+    c.lista = lista_che_contiene(stmt)
+    c.rientro = re.match(r"\s*", mod.righe[stmt.lineno - 1]).group()
+    return c
+
+
+def cambio_togli_elemento(mod, contenitore, indice, descrizione, certezza):
+    """Toglie un elemento da [..], (..), {..} o una coppia chiave: valore da un dizionario."""
+    if isinstance(contenitore, ast.Dict):
+        chiavi, valori = contenitore.keys, contenitore.values
+        if any(k is None for k in chiavi):
+            return None   # {**altro}: meglio a mano
+        primi, ultimi = chiavi, valori
+    else:
+        primi = ultimi = contenitore.elts
+    if len(primi) == 1:
+        vuoto = {ast.List: "[]", ast.Tuple: "()", ast.Set: "set()", ast.Dict: "{}"}[type(contenitore)]
+        return cambio_tra(mod, inizio_di(mod, contenitore), fine_di(mod, contenitore), vuoto,
+                          descrizione, certezza)
+    if indice < len(primi) - 1:
+        return cambio_tra(mod, inizio_di(mod, primi[indice]), inizio_di(mod, primi[indice + 1]), "",
+                          descrizione, certezza)
+    da = inizio_di(mod, primi[indice])
+    a = fine_di(mod, ultimi[indice])
+    resto = mod.righe[a[0] - 1][a[1]:]
+    virgola = re.match(r"\s*,", resto)
+    if virgola:   # "x," alla fine di un elenco su più righe
+        a = (a[0], a[1] + virgola.end())
+    return cambio_tra(mod, da, a, "", descrizione, certezza, ritocco=not isinstance(contenitore,
+                                                                                    ast.Tuple))
+
+
+def condizione_che_contiene(nodo):
+    """(if, operando) se il nodo sta nella condizione di un if: l'operando è il pezzo di un
+    and/or che lo contiene (None se la condizione è tutta lì)."""
+    figlio, padre = nodo, getattr(nodo, "_padre", None)
+    operando = None
+    while padre is not None and not isinstance(padre, ast.stmt):
+        if isinstance(padre, ast.BoolOp) and operando is None:
+            operando = (padre, figlio)
+        figlio, padre = padre, getattr(padre, "_padre", None)
+    if isinstance(padre, ast.If) and figlio is padre.test:
+        return padre, operando
+    return None, None
+
+
+def azione_per(mod, nodo, cosa, schema):
+    """Cosa fare di un nodo (un testo o un nome) per toglierlo senza rompere il codice.
+    Restituisce (cambi, proposta, certezza)."""
+    padre = getattr(nodo, "_padre", None)
+    if isinstance(padre, (ast.List, ast.Tuple, ast.Set)) and any(e is nodo for e in padre.elts):
+        i = next(i for i, e in enumerate(padre.elts) if e is nodo)
+        c = cambio_togli_elemento(mod, padre, i, f"togli {cosa} dall'elenco", PROBABILE)
+        if c is not None:
+            return [c], "tolgo l'elemento dall'elenco", PROBABILE
+    if isinstance(padre, ast.Dict):
+        for i, (k, v) in enumerate(zip(padre.keys, padre.values)):
+            if k is nodo or v is nodo:
+                c = cambio_togli_elemento(mod, padre, i, f"togli {cosa} dal dizionario",
+                                          PROBABILE if k is nodo else INCERTO)
+                if c is not None:
+                    return [c], "tolgo la coppia chiave: valore", c.certezza
+    se, operando = condizione_che_contiene(nodo)
+    if se is not None:
+        if operando is not None:
+            boolop, parte = operando
+            altri = [v for v in boolop.values if v is not parte]
+            if not any(schema.search(segmento(mod.righe, v)) for v in altri):
+                i = next(i for i, v in enumerate(boolop.values) if v is parte)
+                if i < len(boolop.values) - 1:
+                    c = cambio_tra(mod, inizio_di(mod, parte), inizio_di(mod, boolop.values[i + 1]),
+                                   "", f"togli {cosa} dalla condizione", PROBABILE)
+                else:
+                    c = cambio_tra(mod, fine_di(mod, boolop.values[i - 1]), fine_di(mod, parte), "",
+                                   f"togli {cosa} dalla condizione", PROBABILE)
+                return [c], "tolgo solo questo pezzo della condizione (and/or)", PROBABILE
+        if se.orelse:
+            return [], "è la condizione di un if con else/elif: va sistemato a mano", INCERTO
+        certezza = PROBABILE if not [n for n in ast.walk(se.test) if isinstance(n, ast.Constant)
+                                     and isinstance(n.value, str)
+                                     and not schema.search(n.value)] else INCERTO
+        c = cambio_togli_istruzione(mod, se, f"togli l'if con {cosa}", certezza)
+        if c is not None:
+            return [c], "tolgo tutto l'if (la condizione e quello che fa)", certezza
+    if isinstance(padre, ast.Call) and padre.func is nodo:   # chiamata
+        istruzione = getattr(padre, "_padre", None)
+        if isinstance(istruzione, ast.Expr):
+            c = cambio_togli_istruzione(mod, istruzione, f"togli la chiamata a {cosa}", PROBABILE)
+            if c is not None:
+                return [c], "tolgo la chiamata (il suo risultato non è usato)", PROBABILE
+        sopra = getattr(padre, "_padre", None)
+        if isinstance(sopra, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
+                and padre in sopra.decorator_list:
+            nodo = padre
+            padre = sopra
+    if isinstance(padre, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
+            and nodo in padre.decorator_list:
+        c = cambio_togli_istruzione(mod, nodo, f"togli il decoratore {cosa}", PROBABILE)
+        if c is not None:
+            c.lista = None
+            return [c], "tolgo il decoratore", PROBABILE
+    return [], "", INCERTO
+
+
+def cambio_togli_tag(mod, costante, schema):
+    """In un testo con tag separati da virgole ("1girl, brown_hair, smile") toglie solo i tag
+    con la parola. None se il testo non è fatto così."""
+    testo_sorgente = segmento(mod.righe, costante)
+    m = re.match(r"(?is)^([rbuf]*)('''|\"\"\"|'|\")(.*)\2$", testo_sorgente)
+    if not m or "," not in m.group(3) or "\\" in m.group(3):
+        return None
+    prefisso, virgolette, dentro_testo = m.groups()
+    tag = dentro_testo.split(",")
+    tenuti = [t for t in tag if not schema.search(t)]
+    tolti = [t for t in tag if schema.search(t)]
+    if not tolti or not tenuti and len(tag) == 1:
+        return None
+    if tenuti and schema.search(tag[0]):   # tolto il primo tag: niente spazio in testa
+        tenuti[0] = tenuti[0].lstrip(" ")
+    nuovo = prefisso + virgolette + ",".join(tenuti) + virgolette
+    esatti = all(re.fullmatch(schema.pattern, normalizza_tag(t), re.I) for t in tolti)
+    certezza = PROBABILE if esatti else INCERTO
+    elenco = ", ".join(t.strip() for t in tolti)
+    return cambio_tra(mod, inizio_di(mod, costante), fine_di(mod, costante), nuovo,
+                      f"togli il tag {elenco}", certezza), elenco, certezza
+
+
+def cerca(indice, parola, commenti=True, avanzamento=None):
+    """Tutti i punti del progetto in cui compare la parola, con cosa si può fare in ognuno."""
+    schema = schema_parola(parola)
+    risultati = []
+    moduli = [m for m in indice.values() if m.albero is not None]
+    tolte = {}   # (percorso, nome) -> Occorrenza della funzione/costante tolta per intero
+    for numero, mod in enumerate(moduli):
+        if numero % 20 == 0:
+            segnala_avanzamento(avanzamento, "ricerca", numero, len(moduli), relativo(mod.percorso))
+        if not schema.search("\n".join(mod.righe)):
+            continue
+        risultati += cerca_nel_modulo(indice, mod, schema, commenti, tolte)
+    segnala_avanzamento(avanzamento, "ricerca", len(moduli), len(moduli), "")
+    # una funzione o costante tolta: i suoi usi negli altri file
+    for (percorso, nome), occ in list(tolte.items()):
+        risultati += usi_da_togliere(indice, occ, schema)
+    # i punti dentro una funzione che viene tolta per intero non servono più
+    spazi = [(o.mod.percorso, o.cambi[0].riga, o.cambi[0].riga_fine) for o in risultati
+             if o.tipo in ("funzione", "classe", "metodo", "costante") and o.cambi
+             and o.certezza != INCERTO]
+    finali, visti = [], set()
+    for o in risultati:
+        chiave = (os.path.normcase(o.mod.percorso), o.riga, o.colonna, o.tipo)
+        if chiave in visti:
+            continue
+        visti.add(chiave)
+        if o.tipo not in ("funzione", "classe", "metodo", "costante") and any(
+                p == o.mod.percorso and da <= o.riga <= a for p, da, a in spazi):
+            continue
+        finali.append(o)
+    gestiti = {(os.path.normcase(o.mod.percorso), o.riga) for o in finali if o.cambi}
+    finali = [o for o in finali if not (o.tipo == "nome" and
+                                        (os.path.normcase(o.mod.percorso), o.riga) in gestiti)]
+    riempi_pass(finali)
+    finali.sort(key=lambda o: (os.path.normcase(o.mod.percorso), o.riga, o.colonna))
+    return finali
+
+
+def riempi_pass(occorrenze):
+    """Se si tolgono tutte le istruzioni di un blocco, al posto della prima va "pass"."""
+    per_lista = {}
+    for o in occorrenze:
+        for c in o.cambi:
+            lista = getattr(c, "lista", None)
+            if lista is not None:
+                per_lista.setdefault(id(lista), (lista, []))[1].append(c)
+    for lista, cambi in per_lista.values():
+        if len(cambi) >= len(lista):
+            primo = min(cambi, key=lambda c: c.riga)
+            primo.testo = f"{primo.rientro}pass"
+            primo.descrizione += " (al suo posto pass: il blocco resterebbe vuoto)"
+
+
+def cerca_nel_modulo(indice, mod, schema, commenti, tolte):
+    risultati = []
+    sorgente = "\n".join(mod.righe) + "\n"
+    try:
+        gettoni = list(tokenize.generate_tokens(io.StringIO(sorgente).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        gettoni = []
+    costanti = {}
+    for n in mod.nodi:
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            costanti[posizione(mod, n.lineno, n.col_offset)] = n
+    nomi = {}
+    for n in mod.nodi:
+        if isinstance(n, ast.Name):
+            nomi[posizione(mod, n.lineno, n.col_offset)] = n
+        elif isinstance(n, ast.Attribute):
+            nomi[posizione(mod, n.end_lineno, n.end_col_offset - len(n.attr.encode("utf-8")))] = n
+    definizioni = {}
+    for f in mod.funzioni.values():
+        if f.tipo == "modulo" or not f.inizio:
+            continue
+        pos = cerca_parola(mod, f.riga, f.riga, f.nome_breve,
+                           dopo=None if f.tipo == "costante" else r"\b(def|class)\s+")
+        if pos:
+            definizioni[pos] = f
+    tipi_testo = {tokenize.STRING} | {getattr(tokenize, t) for t in ("FSTRING_START", "FSTRING_MIDDLE")
+                                      if hasattr(tokenize, t)}
+    for g in gettoni:
+        if g.type not in tipi_testo | {tokenize.NAME, tokenize.COMMENT}:
+            continue
+        trovato = schema.search(g.string)
+        if not trovato:
+            continue
+        riga, colonna = g.start
+        funzione = entita_alla_riga(mod, riga)
+        dentro_di = funzione.nome if funzione else ""
+        base = dict(mod=mod, riga=riga, colonna=colonna, dentro=dentro_di)
+        if g.type == tokenize.COMMENT:
+            if not commenti:
+                continue
+            testo_riga = mod.righe[riga - 1]
+            if testo_riga.strip().startswith("#"):
+                c = Cambio(mod.percorso, riga, 0, riga, len(testo_riga), RIGA_TOLTA,
+                           "togli la riga di commento", INCERTO)
+                proposta = "tolgo la riga di commento"
+            else:
+                inizio = len(testo_riga[:colonna].rstrip())
+                c = Cambio(mod.percorso, riga, inizio, riga, len(testo_riga), "",
+                           "togli il commento in fondo alla riga", INCERTO)
+                proposta = "tolgo il commento in fondo alla riga"
+            risultati.append(Occorrenza(trovato=g.string.strip(), tipo="commento", proposta=proposta,
+                                        cambi=[c], certezza=INCERTO, **base))
+            continue
+        if g.type in tipi_testo:
+            costante = costanti.get((riga, colonna))
+            if costante is None:
+                risultati.append(Occorrenza(trovato=trovato.group(), tipo="testo",
+                                            proposta="testo composto (f-string): da guardare",
+                                            certezza=INCERTO, **base))
+                continue
+            tag = cambio_togli_tag(mod, costante, schema)
+            if tag is not None:
+                c, elenco, certezza = tag
+                risultati.append(Occorrenza(trovato=elenco, tipo="tag", certezza=certezza,
+                                            proposta="tolgo solo questo tag dal testo",
+                                            cambi=[c], **base))
+                continue
+            cambi, proposta, certezza = azione_per(mod, costante, repr(costante.value), schema)
+            if cambi and normalizza_tag(costante.value).replace(" ", "") != \
+                    normalizza_tag(trovato.group()).replace(" ", ""):
+                certezza = INCERTO   # il testo dice anche altro
+                for c in cambi:
+                    c.certezza = INCERTO
+            risultati.append(Occorrenza(trovato=costante.value if len(costante.value) < 60
+                                        else costante.value[:57] + "...", tipo="testo",
+                                        proposta=proposta or "da guardare: non so toglierlo da solo",
+                                        cambi=cambi, certezza=certezza, **base))
+            continue
+        # un nome: una funzione, classe o costante da togliere per intero?
+        f = definizioni.get((riga, colonna))
+        if f is not None:
+            occ = occorrenza_definizione(mod, f, base)
+            risultati.append(occ)
+            tolte[(mod.percorso, f.nome)] = occ
+            continue
+        nodo = nomi.get((riga, colonna))
+        if nodo is not None and isinstance(nodo, (ast.Name, ast.Attribute)):
+            continue   # gli usi delle funzioni tolte si cercano dopo, con usi_da_togliere
+        risultati.append(Occorrenza(trovato=g.string, tipo="nome", certezza=INCERTO,
+                                    proposta="nome di un parametro o di una variabile: da guardare",
+                                    **base))
+    # nomi usati (variabili, attributi) che non sono funzioni del progetto
+    definite = {f.nome_breve for m in indice.values() for f in m.funzioni.values()}
+    for n in mod.nodi:
+        nome = n.id if isinstance(n, ast.Name) else (n.attr if isinstance(n, ast.Attribute) else None)
+        if nome and schema.search(nome) and nome not in definite:
+            riga, colonna = (posizione(mod, n.lineno, n.col_offset) if isinstance(n, ast.Name) else
+                             posizione(mod, n.end_lineno,
+                                       n.end_col_offset - len(n.attr.encode("utf-8"))))
+            funzione = entita_alla_riga(mod, riga)
+            risultati.append(Occorrenza(mod, riga, colonna, nome, "nome",
+                                        funzione.nome if funzione else "",
+                                        "variabile o attributo: da guardare", [], INCERTO))
+    return risultati
+
+
+def occorrenza_definizione(mod, f, base):
+    tipo = f.tipo if f.tipo in ("funzione", "classe", "metodo", "costante") else "funzione"
+    nodo = nodo_di(mod, f)
+    c = cambio_togli_istruzione(mod, nodo, f"togli {TIPI[f.tipo]}{f.nome}", PROBABILE,
+                                da_riga=f.inizio) if nodo is not None else None
+    proposta = {"funzione": "tolgo la funzione", "classe": "tolgo la classe",
+                "metodo": "tolgo il metodo", "costante": "tolgo la costante"}[tipo]
+    if c is None:
+        return Occorrenza(trovato=f.nome, tipo=tipo, proposta="da togliere a mano", certezza=INCERTO,
+                          **base)
+    return Occorrenza(trovato=f.nome, tipo=tipo, proposta=proposta, cambi=[c], **base)
+
+
+def usi_da_togliere(indice, occ, schema):
+    """Gli usi di una funzione/costante tolta: quelli che si possono togliere senza rompere
+    (import, elenchi, chiamate da sole, decoratori, condizioni) e gli altri da sistemare a mano.
+    Se ne resta qualcuno da sistemare, la definizione resta (incerto) e in quei file resta
+    anche l'import."""
+    mod = occ.mod
+    f = mod.funzioni.get(occ.trovato)
+    if f is None:
+        return []
+    voci, bloccati = [], set()
+    for r in trova_riferimenti(indice, mod, f):
+        if r.tipo == "definizione" or r.alias and r.tipo == "import":
+            continue
+        funzione = entita_alla_riga(r.mod, r.riga)
+        base = dict(mod=r.mod, riga=r.riga, colonna=r.colonna, trovato=r.testo_riga.strip()[:60],
+                    dentro=funzione.nome if funzione else "")
+        if r.tipo == "import":
+            c = cambio_togli_import(r.mod, r.nodo, f.nome_breve)
+            voci.append(("import", Occorrenza(tipo="uso", proposta=f"tolgo '{f.nome_breve}' "
+                                              f"dall'import", cambi=[c] if c else [],
+                                              certezza=PROBABILE, **base)))
+            continue
+        if r.tipo == "testo":
+            voci.append(("altro", Occorrenza(tipo="uso", proposta="il nome in un testo (es. "
+                                             "mock.patch): da guardare", certezza=INCERTO, **base)))
+            continue
+        cambi, proposta, certezza = azione_per(r.mod, r.nodo, f.nome_breve, schema)
+        if r.certezza == INCERTO:
+            certezza = INCERTO
+            for c in cambi:
+                c.certezza = INCERTO
+        if not cambi and r.certezza != INCERTO:
+            bloccati.add(os.path.normcase(r.mod.percorso))
+            proposta = f"usa '{f.nome}' in un modo che non so togliere da solo: da sistemare a mano"
+        elif not cambi:
+            proposta = "forse è un'altra cosa con lo stesso nome: da guardare"
+        voci.append(("uso", Occorrenza(tipo="uso", proposta=proposta, cambi=cambi,
+                                       certezza=certezza, **base)))
+    risultati = []
+    for genere, o in voci:
+        if genere == "import" and os.path.normcase(o.mod.percorso) in bloccati:
+            o.cambi, o.certezza = [], INCERTO
+            o.proposta = "l'import resta: in questo file la funzione è ancora usata"
+        risultati.append(o)
+    if bloccati:
+        punti = sum(1 for g, o in voci if g == "uso" and not o.cambi and o.certezza != INCERTO
+                    or g == "uso" and "da sistemare a mano" in o.proposta)
+        occ.certezza = INCERTO
+        for c in occ.cambi:
+            c.certezza = INCERTO
+        occ.proposta += (f" — ma è ancora usata in {punti} punti da sistemare a mano: "
+                         f"toglierla adesso romperebbe il programma")
+    return risultati
+
+
+def cambio_togli_import(mod, stmt, nome):
+    """Toglie un nome da "from x import a, nome, b" (o tutta la riga se era l'unico)."""
+    if not isinstance(stmt, ast.ImportFrom):
+        return None
+    restano = [a for a in stmt.names if a.name != nome]
+    if not restano:
+        c = cambio_togli_istruzione(mod, stmt, f"togli import {nome}", PROBABILE)
+        return c
+    nuovo = ast.ImportFrom(module=stmt.module, names=restano, level=stmt.level)
+    testo = ast.unparse(nuovo)
+    rientro = re.match(r"\s*", mod.righe[stmt.lineno - 1]).group()
+    if len(rientro + testo) > 100:
+        nomi = ",\n".join(f"{rientro}    {ast.unparse(a)}" for a in restano)
+        testo = f"from {'.' * stmt.level}{stmt.module or ''} import (\n{nomi},\n{rientro})"
+    return cambio_tra(mod, inizio_di(mod, stmt), fine_di(mod, stmt), testo,
+                      f"togli {nome} dall'import", PROBABILE)
+
+
+def piano_togli(occorrenze, parola):
+    """Il piano con tutti i cambi proposti, da guardare e scegliere prima di applicarlo."""
+    piano = Piano(f"Togli '{parola}'")
+    for o in occorrenze:
+        if o.cambi:
+            for c in o.cambi:
+                piano.moduli[c.percorso] = o.mod
+                if c not in piano.cambi:
+                    piano.cambi.append(c)
+        else:
+            piano.saltati.append((f"{relativo(o.mod.percorso)}:{o.riga}", o.proposta))
+    return anteprima_cambi(piano)
 
 
 # ---------------------------------------------------------------- esecuzione del programma
@@ -3081,6 +3591,9 @@ def main(argv=None):
                              "anche il vecchio")
     parser.add_argument("--timeout", type=float, metavar="SECONDI",
                         help="ferma il programma eseguito dopo tanti secondi")
+    parser.add_argument("--cerca", metavar="PAROLA",
+                        help="cerca una parola (anche Brown hair, brown-hair, brownHair) nei file "
+                             "nuovi e dice cosa si potrebbe togliere senza rompere il programma")
     parser.add_argument("--finestra", action="store_true",
                         help="apre la finestra per confrontare e spostare le funzioni")
     args = parser.parse_args(argv)
@@ -3090,6 +3603,21 @@ def main(argv=None):
     else:
         vecchi = posizionali[:1]
         nuovi = args.nuovi or posizionali[1:]
+    if args.cerca:
+        dove = nuovi or posizionali or vecchi
+        if not dove:
+            parser.error("con --cerca serve la cartella o i file in cui cercare")
+        rapporto = confronta_insieme([], dove, args.progetto)
+        occorrenze = cerca(rapporto.indice, args.cerca)
+        for o in occorrenze:
+            stato = "" if not o.cambi else f"[{o.certezza}] "
+            print(f"{relativo(o.mod.percorso)}:{o.riga}  {o.tipo}"
+                  f"{f' in {o.dentro}' if o.dentro else ''}: {o.trovato}")
+            print(f"    {stato}{o.proposta}")
+        togliibili = sum(1 for o in occorrenze if o.cambi)
+        print(f"\n'{args.cerca}': {len(occorrenze)} punti, {togliibili} che si possono togliere "
+              f"(per toglierli usa la finestra: scheda Cerca)")
+        return 0
     if args.finestra:
         return apri_finestra(" | ".join(vecchi) or None, " | ".join(nuovi) or None, args.esegui)
     if not vecchi or not nuovi:

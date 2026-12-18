@@ -684,5 +684,165 @@ class FileSparsiTest(unittest.TestCase):
                                  "pdfapp/vecchio_modulo.py": (False, True)})
 
 
+class CartellaGrandeTest(unittest.TestCase):
+    """Una cartella con più progetti (come H:/AI): niente falsi errori, avanzamento, stop."""
+
+    FILE = {
+        # progetto 1: un file che si chiama come un modulo standard e un pacchetto "diffusers"
+        "uno/main.py": "import math\nimport types\nimport diffusers\nfrom libreria.utile import utile\n"
+                       "print(math.ceil(1.5), types.SimpleNamespace(), diffusers.__version__, utile())\n",
+        "uno/libreria/__init__.py": "",
+        "uno/libreria/utile.py": "def utile():\n    return 1\n",
+        "uno/libreria/ipex/__init__.py": "",
+        "uno/libreria/ipex/diffusers.py": "X = 1\n",
+        "uno/libreria/flux/math.py": "def attenzione():\n    return 0\n",
+        # progetto 2: cartella senza __init__.py, classi con trucchi del corpo della classe
+        "due/app.py": textwrap.dedent("""\
+            from __future__ import annotations
+            from typing import TypedDict
+
+            try:
+                from veloce import Tensore
+            except ImportError:
+                class Tensore:
+                    pass
+
+
+            class Gaussiana:
+                @property
+                def colore(self):
+                    return self._c
+
+                @colore.setter
+                def colore(self, valore):
+                    self._c = valore
+
+                class Info(TypedDict):
+                    x: int
+
+                Tipo = Info
+
+                class Figlia(Info):
+                    pass
+
+                def esegui(self, info: Info) -> Info:
+                    return Tensore(1, 2, 3)
+
+                vecchio_nome = esegui
+
+
+            class Base:
+                def fai(self):
+                    return self.passo(1, extra=2)
+
+                def passo(self, n):
+                    return n
+
+
+            class Derivata(Base):
+                def passo(self, n, extra=0):
+                    return n + extra
+
+
+            from typing import overload
+
+
+            @overload
+            def doppia(x: int) -> int: ...
+            @overload
+            def doppia(x: str) -> str: ...
+            def doppia(x):
+                return x * 2
+
+
+            class SalvaMixin:
+                def salva(self):
+                    return self.scrivi()
+            """),
+        "due/strumenti/live.py": "def controlla():\n    return True\n",
+        "due/tests/test_live.py": "import live\nlive.controlla()\n",
+        "due/requirements.txt": "",
+    }
+
+    def setUp(self):
+        self.cartella = tempfile.TemporaryDirectory()
+        self.dir = self.cartella.name
+        for nome, testo in self.FILE.items():
+            percorso = os.path.join(self.dir, nome)
+            os.makedirs(os.path.dirname(percorso), exist_ok=True)
+            with open(percorso, "w", encoding="utf-8") as f:
+                f.write(testo)
+
+    def tearDown(self):
+        self.cartella.cleanup()
+
+    def test_nessun_falso_errore(self):
+        indice = confronta_py.indicizza_cartella(self.dir)
+        errori = [f"{os.path.relpath(p.file, self.dir)}:{p.riga} {p.messaggio}"
+                  for m in indice.values() for p in confronta_py.controlla_modulo(m, indice)]
+        self.assertEqual(errori, [])
+
+    def test_import_come_li_risolve_python(self):
+        indice = confronta_py.indicizza_cartella(self.dir)
+        main = indice["uno.main"]
+        risolvi = confronta_py.risolvi_modulo
+        self.assertIsNone(risolvi("math", main, indice))            # libreria standard
+        self.assertIsNone(risolvi("diffusers", main, indice))       # sta in un pacchetto
+        self.assertIs(risolvi("libreria", main, indice), indice["uno.libreria"])
+        self.assertIs(risolvi("libreria.utile", main, indice), indice["uno.libreria.utile"])
+        test = indice["due.tests.test_live"]                         # sys.path aggiunto a mano
+        self.assertIs(risolvi("live", test, indice), indice["due.strumenti.live"])
+
+    def test_si_ferma_e_dice_dove_e(self):
+        fasi = []
+
+        def avanzamento(fase, fatto, totale, dettaglio):
+            fasi.append((fase, fatto, totale))
+            if fase == "controlli":
+                raise confronta_py.Interrotto()
+        with self.assertRaises(confronta_py.Interrotto):
+            confronta_py.confronta_cartelle(os.path.join(self.dir, "uno"),
+                                            os.path.join(self.dir, "due"), avanzamento=avanzamento)
+        self.assertEqual(fasi[0][0], "lettura")
+        self.assertEqual(fasi[-1][0], "controlli")
+
+    def test_aggiornamento_veloce_uguale_a_quello_completo(self):
+        vecchio = os.path.join(self.dir, "vecchio_utile.py")
+        with open(vecchio, "w", encoding="utf-8") as f:
+            f.write("def utile(a):\n    return a\n")
+        rapporto = confronta_py.confronta_insieme([vecchio], [os.path.join(self.dir, "uno")])
+        conf = rapporto.confronti[0]
+        self.assertEqual(conf.nome, "vecchio_utile.py → libreria/utile.py")
+        mod = conf.nuovo
+        righe = confronta_py.sostituisci_entita(conf.vecchio, conf.vecchio.funzioni["utile"], mod,
+                                                mod.funzioni["utile"])
+        confronta_py.scrivi_modulo(mod, righe)
+        veloce = confronta_py.aggiorna_rapporto(rapporto, [mod.percorso])
+        completo = confronta_py.confronta_insieme([vecchio], [os.path.join(self.dir, "uno")])
+
+        def riassunto(r):
+            return (sorted((p.gravita, p.file, p.riga, p.messaggio) for p in r.problemi),
+                    [(c.nome, [(v.stato, (v.nuova or v.vecchia).nome) for v in c.voci])
+                     for c in r.confronti])
+        self.assertEqual(riassunto(veloce), riassunto(completo))
+        self.assertIn("la chiamata 'utile(...)' manca 'a'",
+                      "\n".join(p.messaggio for p in veloce.problemi))
+
+    def test_problemi_del_mio_progetto_prima(self):
+        vecchio = os.path.join(self.dir, "vecchio_utile.py")
+        with open(vecchio, "w", encoding="utf-8") as f:
+            f.write("def utile():\n    return 2\n")
+        with open(os.path.join(self.dir, "due/rotto.py"), "w", encoding="utf-8") as f:
+            f.write("non_esiste()\n")
+        rapporto = confronta_py.confronta_insieme(
+            [vecchio], [os.path.join(self.dir, "uno/libreria/utile.py")], progetto=self.dir)
+        rotto = [p for p in rapporto.problemi if p.file.endswith("rotto.py")]
+        self.assertEqual(len(rotto), 1)
+        self.assertFalse(rotto[0].vicino)
+        posizione = rapporto.problemi.index(rotto[0])
+        self.assertTrue(all(p.vicino for p in rapporto.problemi[:posizione]))
+        self.assertTrue(all(not p.vicino for p in rapporto.problemi[posizione:]))
+
+
 if __name__ == "__main__":
     unittest.main()

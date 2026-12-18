@@ -52,13 +52,38 @@ import sys
 import tempfile
 import time
 import tokenize
+import warnings
 import webbrowser
 from collections import Counter
 from dataclasses import dataclass, field
 
 CARTELLE_IGNORATE = {".git", ".hg", ".svn", "__pycache__", "venv", ".venv", "env", ".env",
-                     "build", "dist", "node_modules", "site-packages", ".tox", ".nox",
-                     ".mypy_cache", ".pytest_cache", ".idea", ".vscode"}
+                     "build", "dist", "node_modules", "site-packages", "dist-packages", ".tox",
+                     ".nox", ".mypy_cache", ".pytest_cache", ".idea", ".vscode",
+                     "python_embeded", "python_embedded"}
+
+
+def moduli_standard():
+    """I nomi dei moduli della libreria standard (math, types, json…): mai file del progetto."""
+    if not hasattr(moduli_standard, "nomi"):
+        nomi = set(getattr(sys, "stdlib_module_names", ())) | set(sys.builtin_module_names)
+        if not getattr(sys, "stdlib_module_names", None):   # Python 3.9
+            import sysconfig
+            cartella = sysconfig.get_paths()["stdlib"]
+            for voce in os.listdir(cartella):
+                nome, est = os.path.splitext(voce)
+                if est == ".py" or (not est and os.path.isdir(os.path.join(cartella, voce))):
+                    nomi.add(nome)
+        nomi.discard("__main__")
+        moduli_standard.nomi = nomi
+    return moduli_standard.nomi
+
+
+SEGNI_DI_PROGETTO = (".git", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")
+
+
+class Interrotto(Exception):
+    """Il confronto è stato fermato da chi lo usa."""
 DECORATORI_SICURI = {"staticmethod", "classmethod", "cache", "lru_cache",
                      "functools.cache", "functools.lru_cache"}
 NOMI_MODULO = {"__name__", "__file__", "__doc__", "__spec__", "__loader__", "__package__",
@@ -98,24 +123,59 @@ class Parametri:
 
 @dataclass
 class Funzione:
+    """Una funzione, classe, metodo o costante. corpo (codice normalizzato, per riconoscere le
+    rinomine), impronta (cambia se cambia il codice), sorgente (testo, per il diff) e numeri
+    (Counter dei numeri scritti nel codice) si calcolano solo quando servono: in un progetto
+    grande servono solo per i file confrontati."""
     nome: str              # "funzione", "Classe" o "Classe.metodo"
-    tipo: str              # funzione, metodo, classe
+    tipo: str              # funzione, metodo, classe, costante, modulo
     firma: str
     descrizione: str
     riga: int
-    impronta: str          # cambia se cambia il codice (docstring esclusa)
-    corpo: str             # codice normalizzato, per riconoscere le rinomine
-    sorgente: str          # testo originale, per il diff
     decoratori: list
     parametri: object = None   # Parametri, o None se non si possono controllare le chiamate
     inizio: int = 0            # prima riga nel file, compresi decoratori e commenti sopra
     fine: int = 0              # ultima riga nel file
     rientro: str = ""          # spazi prima della def
-    numeri: object = None      # Counter dei numeri scritti nel codice
+    nodo: object = field(default=None, repr=False, compare=False)
+    righe: object = field(default=None, repr=False, compare=False)
+
+    def __getattr__(self, nome):
+        if nome in ("corpo", "impronta", "sorgente", "numeri") and "nodo" in self.__dict__:
+            completa_funzione(self)
+            return self.__dict__[nome]
+        raise AttributeError(nome)
 
     @property
     def nome_breve(self):
         return self.nome.rsplit(".", 1)[-1]
+
+
+def completa_funzione(f):
+    """Calcola corpo, impronta, sorgente e numeri dal nodo."""
+    n, righe = f.nodo, f.righe
+    if f.tipo == "modulo":   # n è l'elenco delle istruzioni fuori dalle funzioni
+        corpo = "\n".join(ast.unparse(s) for s in n)
+        f.corpo, f.impronta = corpo, impronta(corpo)
+        f.sorgente = "\n".join(segmento(righe, s) for s in n)
+        f.numeri = numeri_in(n)
+    elif f.tipo == "classe":
+        resto = [s for s in senza_docstring(n.body)
+                 if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+        corpo = "\n".join(ast.unparse(s) for s in resto)
+        f.corpo, f.impronta = corpo, impronta("\n".join(f.decoratori) + f.firma + corpo)
+        f.sorgente = "\n".join(righe[n.lineno - 1:n.lineno]) + "\n" + corpo
+        f.numeri = numeri_in(resto)
+    elif f.tipo == "costante":
+        valore = ast.unparse(n.value)
+        f.corpo, f.impronta = valore, impronta(valore)
+        f.sorgente = segmento(righe, n)
+        f.numeri = numeri_in([n.value])
+    else:
+        corpo = "\n".join(ast.unparse(s) for s in senza_docstring(n.body))
+        f.corpo, f.impronta = corpo, impronta("\n".join(f.decoratori) + f.firma + corpo)
+        f.sorgente = segmento(righe, n)
+        f.numeri = numeri_in([n])
 
 
 @dataclass
@@ -145,6 +205,7 @@ class Modulo:
     codifica: str = "utf-8"
     a_capo: str = "\n"
     finale_a_capo: bool = True
+    nodi: list = field(default_factory=list)   # tutti i nodi dell'albero, calcolati una volta
 
     @property
     def pacchetto(self):
@@ -159,6 +220,7 @@ class Problema:
     file: str
     riga: int
     messaggio: str
+    vicino: bool = True   # nel progetto dei file confrontati (o in un file che li usa)
 
 
 @dataclass
@@ -204,6 +266,26 @@ def leggi(percorso, dettagli=False):
     finale = testo.endswith(("\n", "\r"))
     testo = testo.replace("\r\n", "\n").replace("\r", "\n")
     return (testo, codifica, a_capo, finale) if dettagli else testo
+
+
+def dividi_righe(testo):
+    """Le righe come le conta Python (solo \\n: splitlines() taglierebbe anche altri caratteri)."""
+    righe = testo.split("\n")
+    if righe and righe[-1] == "":
+        righe.pop()
+    return righe
+
+
+def segmento(righe, nodo):
+    """Il testo di un nodo (come ast.get_source_segment, ma senza rileggere tutto il file)."""
+    if getattr(nodo, "end_lineno", None) is None or nodo.end_lineno > len(righe):
+        return ""
+    r1, r2 = nodo.lineno - 1, nodo.end_lineno - 1
+    if r1 == r2:
+        return righe[r1].encode("utf-8")[nodo.col_offset:nodo.end_col_offset].decode("utf-8", "replace")
+    primo = righe[r1].encode("utf-8")[nodo.col_offset:].decode("utf-8", "replace")
+    ultimo = righe[r2].encode("utf-8")[:nodo.end_col_offset].decode("utf-8", "replace")
+    return "\n".join([primo] + righe[r1 + 1:r2] + [ultimo])
 
 
 def descrizione_di(nodo, righe):
@@ -274,28 +356,20 @@ def crea_funzione(nodo, nome, tipo, righe, sorgente, in_classe):
         firma += f" -> {ast.unparse(nodo.returns)}"
     if isinstance(nodo, ast.AsyncFunctionDef):
         firma = "async " + firma
-    corpo = "\n".join(ast.unparse(s) for s in senza_docstring(nodo.body))
     parametri = None
     if all(d in DECORATORI_SICURI for d in decoratori):
         statico = "staticmethod" in decoratori
         parametri = Parametri.da_ast(nodo.args, salta_primo=in_classe and not statico)
-    return Funzione(nome, tipo, firma, descrizione_di(nodo, righe), nodo.lineno,
-                    impronta("\n".join(decoratori) + firma + corpo), corpo,
-                    ast.get_source_segment(sorgente, nodo) or "", decoratori, parametri,
-                    *estensione(nodo, righe), numeri_in([nodo]))
+    return Funzione(nome, tipo, firma, descrizione_di(nodo, righe), nodo.lineno, decoratori,
+                    parametri, *estensione(nodo, righe), nodo=nodo, righe=righe)
 
 
 def crea_classe(nodo, nome, righe, sorgente):
     basi = [ast.unparse(b) for b in nodo.bases]
     decoratori = [nome_decoratore(d) for d in nodo.decorator_list]
     firma = f"({', '.join(basi + [ast.unparse(k) for k in nodo.keywords])})" if basi or nodo.keywords else ""
-    resto = [s for s in senza_docstring(nodo.body)
-             if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
-    corpo = "\n".join(ast.unparse(s) for s in resto)
-    sorgente_breve = "\n".join(righe[nodo.lineno - 1:nodo.lineno]) + "\n" + corpo
-    return Funzione(nome, "classe", firma, descrizione_di(nodo, righe), nodo.lineno,
-                    impronta("\n".join(decoratori) + firma + corpo), corpo, sorgente_breve,
-                    decoratori, None, *estensione(nodo, righe), numeri_in(resto))
+    return Funzione(nome, "classe", firma, descrizione_di(nodo, righe), nodo.lineno, decoratori,
+                    None, *estensione(nodo, righe), nodo=nodo, righe=righe)
 
 
 COSTANTE = re.compile(r"^_*[A-Z][A-Z0-9_]*$")
@@ -325,8 +399,7 @@ def crea_costante(stmt, prefisso, righe, sorgente):
             i -= 1
         descrizione = " ".join(c for c in commenti if c)
     return Funzione(prefisso + bersaglio.id, "costante", f" = {breve}", descrizione, stmt.lineno,
-                    impronta(valore), valore, ast.get_source_segment(sorgente, stmt) or "", [],
-                    None, *estensione(stmt, righe), numeri_in([stmt.value]))
+                    [], None, *estensione(stmt, righe), nodo=stmt, righe=righe)
 
 
 def blocchi_figli(stmt):
@@ -366,14 +439,14 @@ def nomi_assegnati(nodo):
     return trovati
 
 
-def conta_legami(albero):
+def conta_legami(nodi):
     """Per ogni nome, quante volte viene assegnato in tutto il file (in qualsiasi funzione)."""
     conta = {}
 
     def aggiungi(nome):
         conta[nome] = conta.get(nome, 0) + 1
 
-    for n in ast.walk(albero):
+    for n in nodi:
         if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
             aggiungi(n.id)
         elif isinstance(n, ast.arg):
@@ -406,25 +479,37 @@ def analizza(percorso, nome_modulo, testo=None):
     except OSError as e:
         mod.errore = f"impossibile leggere il file: {e}"
         return mod
-    mod.righe = sorgente.splitlines()
+    mod.righe = dividi_righe(sorgente)
     try:
-        mod.albero = ast.parse(sorgente, filename=percorso)
-    except SyntaxError as e:
-        mod.errore = f"errore di sintassi: {e.msg}"
-        mod.riga_errore = e.lineno or 0
+        with warnings.catch_warnings():   # es. "invalid escape sequence" nei file degli altri
+            warnings.simplefilter("ignore")
+            mod.albero = ast.parse(sorgente, filename=percorso)
+    except (SyntaxError, ValueError) as e:
+        mod.errore = f"errore di sintassi: {getattr(e, 'msg', e)}"
+        mod.riga_errore = getattr(e, "lineno", 0) or 0
         return mod
-    for n in ast.walk(mod.albero):
+    nodi = [mod.albero]   # un solo giro sull'albero: elenco dei nodi e padre di ognuno
+    for n in nodi:
         for figlio in ast.iter_child_nodes(n):
             figlio._padre = n
-    mod.legami = conta_legami(mod.albero)
+            nodi.append(figlio)
+    mod.nodi = nodi
+    mod.legami = conta_legami(nodi)
     mod.dinamico = "globals()" in sorgente
 
     def visita(blocco, prefisso, classe):
-        visti, costanti_viste = {}, set()
+        visti, costanti_viste, voluti = {}, set(), set()
         for stmt in blocco:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 nome = prefisso + stmt.name
-                duplicato = stmt.name in visti
+                duplicato = stmt.name in visti and not ridefinizione_voluta(stmt) \
+                    and stmt.name not in voluti
+                if ridefinizione_voluta(stmt) or any(nome_decoratore(d) in ("property", "overload",
+                                                                             "typing.overload",
+                                                                             "functools.singledispatch",
+                                                                             "singledispatch")
+                                                     for d in stmt.decorator_list):
+                    voluti.add(stmt.name)
                 if duplicato:
                     mod.duplicati.append((nome, visti[stmt.name], stmt.lineno))
                 visti[stmt.name] = stmt.lineno
@@ -477,16 +562,26 @@ def analizza(percorso, nome_modulo, testo=None):
                if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
                and crea_costante(s, "", mod.righe, sorgente) is None]
     if sciolto:
-        testo_sciolto = "\n".join(ast.get_source_segment(sorgente, s) or "" for s in sciolto)
         sciolta = Funzione(
             CODICE_SCIOLTO, "modulo", "", "import, variabili e codice eseguito all'avvio del file",
-            sciolto[0].lineno, impronta("\n".join(ast.unparse(s) for s in sciolto)),
-            "\n".join(ast.unparse(s) for s in sciolto), testo_sciolto, [], numeri=numeri_in(sciolto))
+            sciolto[0].lineno, [], nodo=sciolto, righe=mod.righe)
         mod.funzioni = {CODICE_SCIOLTO: sciolta, **mod.funzioni}
-    for n in ast.walk(mod.albero):  # `global x` in una funzione crea x nel modulo
+    for n in mod.nodi:  # `global x` in una funzione crea x nel modulo
         if isinstance(n, ast.Global):
             mod.nomi_globali.update(n.names)
     return mod
+
+
+def ridefinizione_voluta(stmt):
+    """@x.setter, @x.getter, @x.deleter, @overload, @x.register: definire di nuovo lo stesso
+    nome è il modo normale di scriverli, non un errore."""
+    for d in getattr(stmt, "decorator_list", []):
+        testo = nome_decoratore(d)
+        if testo in ("overload", "typing.overload") or testo.endswith(".register") or (
+                isinstance(d if not isinstance(d, ast.Call) else d.func, ast.Attribute)
+                and testo.split(".")[0] == stmt.name):
+            return True
+    return False
 
 
 def parametri_classe(nodo, info):
@@ -495,8 +590,6 @@ def parametri_classe(nodo, info):
         return None
     if "__init__" in info.metodi:
         return info.metodi["__init__"].parametri
-    if not nodo.bases:
-        return Parametri([], [], [], [], [], False, False)
     return None
 
 
@@ -602,24 +695,97 @@ def file_python(cartella):
     for radice, cartelle, files in os.walk(cartella):
         cartelle[:] = sorted(c for c in cartelle
                              if c not in CARTELLE_IGNORATE and not c.endswith(".egg-info")
-                             and not c.startswith("."))
+                             and not c.startswith(".")
+                             and not os.path.exists(os.path.join(radice, c, "pyvenv.cfg")))
         for f in sorted(files):
             if f.endswith(".py"):
                 completo = os.path.join(radice, f)
                 yield completo, os.path.relpath(completo, cartella)
 
 
-def indicizza_cartella(cartella, ricorsiva=True, escludi=()):
+class Indice(dict):
+    """I moduli del progetto per nome, con le tabelle per risolvere gli import in fretta.
+    radice: la cartella da cui sono calcolati i nomi con i punti (es. pacchetto.modulo)."""
+
+    def __init__(self, *args, radice=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.radice = os.path.abspath(radice) if radice else None
+
+    def __setitem__(self, chiave, valore):
+        super().__setitem__(chiave, valore)
+        self._tabelle = None
+
+    def tabelle(self):
+        if getattr(self, "_tabelle", None) is None:
+            per_ultimo, pacchetti, basi = {}, set(), set()
+            for k, m in self.items():
+                per_ultimo.setdefault(k.rsplit(".", 1)[-1], []).append(k)
+                if os.path.basename(m.percorso) == "__init__.py":
+                    pacchetti.add(os.path.dirname(m.percorso))
+                for n in m.nodi:
+                    if isinstance(n, ast.ClassDef):
+                        basi.update(ast.unparse(b).rsplit(".", 1)[-1] for b in n.bases)
+            self._tabelle = (per_ultimo, pacchetti, basi)
+        return self._tabelle
+
+    def prefisso(self, cartella):
+        """Il nome con i punti di una cartella dentro la radice ("" per la radice, None fuori)."""
+        if not self.radice:
+            return None
+        rel = os.path.relpath(cartella, self.radice)
+        if rel == ".":
+            return ""
+        if rel.startswith(".."):
+            return None
+        return rel.replace(os.sep, ".").replace("/", ".")
+
+
+def radice_di_progetto(cartella, limite):
+    """La cartella più vicina che sembra la radice di un progetto (.git, pyproject.toml…)."""
+    cache = radice_di_progetto.__dict__.setdefault("cache", {})
+    chiave = (cartella, limite)
+    if chiave not in cache:
+        corrente, trovata = cartella, None
+        while True:
+            if any(os.path.exists(os.path.join(corrente, s)) for s in SEGNI_DI_PROGETTO):
+                trovata = corrente
+                break
+            if not limite or os.path.normcase(corrente) == os.path.normcase(limite):
+                break
+            sopra = os.path.dirname(corrente)
+            if sopra == corrente:
+                break
+            corrente = sopra
+        cache[chiave] = trovata or limite
+    return cache[chiave]
+
+
+def classi_usate_come_base(indice):
+    """I nomi delle classi da cui eredita qualche altra classe del progetto."""
+    if isinstance(indice, Indice):
+        return indice.tabelle()[2]
+    return {ast.unparse(b).rsplit(".", 1)[-1] for m in indice.values() for n in m.nodi
+            if isinstance(n, ast.ClassDef) for b in n.bases}
+
+
+def segnala_avanzamento(avanzamento, fase, fatto, totale, dettaglio=""):
+    if avanzamento is not None:
+        avanzamento(fase, fatto, totale, dettaglio)   # può sollevare Interrotto
+
+
+def indicizza_cartella(cartella, ricorsiva=True, escludi=(), avanzamento=None):
     escludi = {os.path.normcase(os.path.abspath(e)) for e in escludi}
-    indice = {}
+    indice = Indice(radice=cartella)
     if ricorsiva:
-        elenco = file_python(cartella)
+        elenco = list(file_python(cartella))
     else:
-        elenco = ((os.path.join(cartella, f), f) for f in sorted(os.listdir(cartella))
-                  if f.endswith(".py") and os.path.isfile(os.path.join(cartella, f)))
-    for completo, relativo in elenco:
+        elenco = [(os.path.join(cartella, f), f) for f in sorted(os.listdir(cartella))
+                  if f.endswith(".py") and os.path.isfile(os.path.join(cartella, f))]
+    for i, (completo, relativo) in enumerate(elenco):
         if os.path.normcase(os.path.abspath(completo)) in escludi:
             continue
+        if i % 10 == 0:
+            segnala_avanzamento(avanzamento, "lettura", i, len(elenco), relativo)
         nome = nome_modulo_da_percorso(relativo)
         indice[nome] = analizza(completo, nome)
     return indice
@@ -633,15 +799,53 @@ def risolvi_modulo(nome, mod, indice, livello=0):
             base = base[:len(base) - (livello - 1)]
         completo = ".".join(base + ([nome] if nome else []))
         return indice.get(completo)
+    if nome.split(".")[0] in moduli_standard():   # import math, import types…: non è del progetto
+        return None
     if nome in indice:
         return indice[nome]
-    cartella = os.path.dirname(mod.percorso)   # script che importano un file vicino
-    for m in indice.values():
-        if os.path.dirname(m.percorso) == cartella and m.nome.rsplit(".", 1)[-1] == nome \
-                and os.path.basename(m.percorso) != "__init__.py":
-            return m
-    candidati = [m for k, m in indice.items() if k.endswith("." + nome)]
-    return candidati[0] if len(candidati) == 1 else None
+    if not isinstance(indice, Indice):
+        indice = Indice(indice, radice=os.path.commonpath(
+            [os.path.dirname(m.percorso) for m in indice.values()]) if indice else None)
+    per_ultimo, pacchetti, _ = indice.tabelle()
+    # come Python: "import x" trova x in una cartella che sta nel percorso di ricerca, cioè la
+    # cartella dello script o una sopra (mai la cartella di un pacchetto, con __init__.py)
+    cartella = os.path.dirname(mod.percorso)
+    while True:
+        if cartella not in pacchetti:
+            prefisso = indice.prefisso(cartella)
+            if prefisso is not None:
+                candidato = indice.get(f"{prefisso}.{nome}" if prefisso else nome)
+                if candidato is not None:
+                    return candidato
+            elif not indice.radice and os.path.normcase(cartella) == os.path.normcase(
+                    os.path.dirname(mod.percorso)):
+                for k in per_ultimo.get(nome.rsplit(".", 1)[-1], []):
+                    m = indice[k]
+                    if os.path.dirname(m.percorso) == cartella and \
+                            os.path.basename(m.percorso) != "__init__.py":
+                        return m
+        if not indice.radice or os.path.normcase(cartella) == os.path.normcase(indice.radice):
+            break
+        sopra = os.path.dirname(cartella)
+        if sopra == cartella:
+            break
+        cartella = sopra
+    # cartelle aggiunte a mano a sys.path (es. i test che importano da tools/): un solo file con
+    # quel nome nello stesso progetto
+    progetto = radice_di_progetto(os.path.dirname(mod.percorso), indice.radice)
+    profondita = nome.count(".") + 1
+    candidati = []
+    for k in per_ultimo.get(nome.rsplit(".", 1)[-1], []):
+        m = indice[k]
+        if not (k == nome or k.endswith("." + nome)) or not progetto or not os.path.normcase(
+                m.percorso).startswith(os.path.normcase(progetto) + os.sep):
+            continue
+        base = m.percorso   # la cartella che dovrebbe stare in sys.path: non un pacchetto
+        for _ in range(profondita + (os.path.basename(m.percorso) == "__init__.py")):
+            base = os.path.dirname(base)
+        if base not in pacchetti:
+            candidati.append(k)
+    return indice[candidati[0]] if len(candidati) == 1 else None
 
 
 def sottomodulo(m, nome, indice):
@@ -697,6 +901,8 @@ def membri_classe(mod, nome_classe, visti=None):
     for base in info.basi:
         if base == "object":
             continue
+        if mod.legami.get(base, 0) > 1:   # definita due volte (es. una di riserva in try/except)
+            completo = False
         bm, ba, bc = membri_classe(mod, base, visti)
         metodi.update(bm)
         attributi |= ba
@@ -723,12 +929,13 @@ def controlla_modulo(mod, indice):
 
     # nomi usati ma mai definiti
     star = any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
-               for n in ast.walk(mod.albero))
+               for n in mod.nodi)
     if not star:
         non_definiti = {}
-        for n in ast.walk(mod.albero):
+        for n in mod.nodi:
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) \
-                    and n.id not in mod.legami and n.id not in NOMI_PREDEFINITI:
+                    and n.id not in mod.legami and n.id not in NOMI_PREDEFINITI \
+                    and not nome_della_classe(n):
                 non_definiti.setdefault(n.id, []).append(n.lineno)
         for nome, righe in sorted(non_definiti.items(), key=lambda x: x[1][0]):
             dove = "" if len(righe) == 1 else f" (usato {len(righe)} volte, righe " \
@@ -739,7 +946,7 @@ def controlla_modulo(mod, indice):
     # import dal progetto e alias di moduli del progetto
     alias = {}           # nome nel file -> Modulo del progetto
     importati = {}       # nome nel file -> (Modulo, nome originale)
-    for n in ast.walk(mod.albero):
+    for n in mod.nodi:
         if isinstance(n, ast.ImportFrom):
             sorgente = risolvi_modulo(n.module or "", mod, indice, n.level)
             if sorgente is None:
@@ -782,7 +989,7 @@ def controlla_modulo(mod, indice):
             return sottomodulo(base, espr.attr, indice) if base else None
         return None
 
-    for n in ast.walk(mod.albero):
+    for n in mod.nodi:
         if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load):
             m = modulo_di(n.value)
             if m is None or m.dinamico or m.errore or sottomodulo(m, n.attr, indice):
@@ -792,21 +999,22 @@ def controlla_modulo(mod, indice):
                                           f"'{n.attr}' non esiste{suggerimento(n.attr, m.nomi_globali)}")
 
     # chiamate a funzioni di cui si conosce la firma
-    for n in ast.walk(mod.albero):
+    for n in mod.nodi:
         if not isinstance(n, ast.Call):
             continue
         bersaglio, sede = None, mod
         if isinstance(n.func, ast.Name):
             nome = n.func.id
             f = funzione_di_modulo(mod, nome)
-            if f and mod.legami.get(nome, 0) == mod.legami_modulo.get(nome, 0):
+            if f and mod.legami.get(nome, 0) == mod.legami_modulo.get(nome, 0) == 1:
                 bersaglio = f
             elif nome in importati:
                 sede, originale = importati[nome]
-                bersaglio = funzione_di_modulo(sede, originale)
+                if sede.legami_modulo.get(originale, 0) == 1:   # due definizioni (es. try/except):
+                    bersaglio = funzione_di_modulo(sede, originale)   # non si sa quale vale
         elif isinstance(n.func, ast.Attribute):
             sede = modulo_di(n.func.value)
-            if sede is not None:
+            if sede is not None and sede.legami_modulo.get(n.func.attr, 0) == 1:
                 bersaglio = funzione_di_modulo(sede, n.func.attr)
         if bersaglio is None or bersaglio.parametri is None:
             continue
@@ -820,8 +1028,13 @@ def controlla_modulo(mod, indice):
                                       f"firma attuale: {mostrata.nome}{firma_breve(mostrata)} "
                                       f"({origine})")
 
-    # self.metodo() dentro le classi
+    # self.metodo() dentro le classi (non per le classi da cui altre ereditano: i metodi e gli
+    # argomenti possono venire dalle sottoclassi)
+    basi = classi_usate_come_base(indice)
     for nome_classe in mod.classi:
+        breve = nome_classe.rsplit(".", 1)[-1]
+        if breve in basi or breve.endswith("Mixin") or mod.legami.get(breve, 0) > 1:
+            continue
         metodi, attributi, completo = membri_classe(mod, nome_classe)
         for f in mod.classi[nome_classe].metodi.values():
             nodo = nodo_della_funzione(mod, f)
@@ -851,13 +1064,42 @@ def controlla_modulo(mod, indice):
     return problemi
 
 
+def nome_della_classe(n):
+    """True se il nome è usato direttamente nel corpo di una classe (anche in un decoratore,
+    es. @x.setter) ed è definito lì: un metodo, una classe interna o un attributo."""
+    figlio, padre = n, getattr(n, "_padre", None)
+    while padre is not None:
+        if isinstance(padre, ast.ClassDef):
+            if figlio in padre.bases or figlio in padre.keywords or figlio in padre.decorator_list:
+                figlio, padre = padre, getattr(padre, "_padre", None)   # si leggono fuori
+                continue
+            break
+        if isinstance(padre, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and figlio not in padre.decorator_list \
+                and figlio is not padre.args and figlio is not padre.returns:
+            return False   # dentro un metodo: il corpo della classe non si vede (ma decoratori,
+            #                annotazioni e valori predefiniti sì)
+        if isinstance(padre, ast.Lambda):
+            return False
+        figlio, padre = padre, getattr(padre, "_padre", None)
+    if padre is None:
+        return False
+    for stmt in padre.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if stmt.name == n.id:
+                return True
+        elif n.id in nomi_assegnati(stmt):
+            return True
+    return False
+
+
 def firma_breve(f):
     return f.firma.replace("(self, ", "(").replace("(self)", "()") \
         .replace("(cls, ", "(").replace("(cls)", "()")
 
 
 def nodo_della_funzione(mod, f):
-    for n in ast.walk(mod.albero):
+    for n in mod.nodi:
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.lineno == f.riga \
                 and n.name == f.nome_breve:
             return n
@@ -868,6 +1110,9 @@ def usi_da_verificare(confronti, indice, gia_segnalati):
     """Dove compaiono ancora i nomi di funzioni rimosse o con una firma non più compatibile."""
     cercati = {}   # nome breve -> (spiegazione, tipo, percorso del file, parametri nuovi o None)
     for conf in confronti:
+        if conf.nuovo is None and conf.abbinamento in ("nessun file corrispondente",
+                                                       "senza abbinamento (scelto da te)"):
+            continue   # un file vecchio sparso senza il suo nuovo: le sue funzioni non sono "rimosse"
         sede = (conf.nuovo or conf.vecchio).percorso
         for v in conf.voci:
             if v.stato == "rimossa":
@@ -889,7 +1134,7 @@ def usi_da_verificare(confronti, indice, gia_segnalati):
             continue
         nomefile = os.path.relpath(mod.percorso)
         trovati = {}   # (nome, testo) -> righe
-        for n in ast.walk(mod.albero):
+        for n in mod.nodi:
             if isinstance(n, ast.Attribute) and n.attr in cercati \
                     and isinstance(n.ctx, ast.Load):
                 nome = n.attr
@@ -934,17 +1179,20 @@ class Rapporto:
     cartella_controllata: str
     indice: dict = field(default_factory=dict)
     esecuzioni: list = field(default_factory=list)
+    problemi_moduli: dict = field(default_factory=dict)   # file -> problemi di controlla_modulo
     radice_nuova: str = ""     # cartella del progetto nuovo (per eseguire il vecchio in una copia)
     vecchi_sparsi: bool = False  # i vecchi sono file singoli, non un progetto da eseguire così com'è
 
 
-def confronta_file(vecchio, nuovo, progetto=None):
+def confronta_file(vecchio, nuovo, progetto=None, avanzamento=None):
     if progetto:
-        indice = indicizza_cartella(progetto, ricorsiva=True, escludi=[vecchio])
+        indice = indicizza_cartella(progetto, ricorsiva=True, escludi=[vecchio],
+                                    avanzamento=avanzamento)
         cartella = progetto
     else:
         cartella = os.path.dirname(os.path.abspath(nuovo))
-        indice = indicizza_cartella(cartella, ricorsiva=False, escludi=[vecchio])
+        indice = indicizza_cartella(cartella, ricorsiva=False, escludi=[vecchio],
+                                    avanzamento=avanzamento)
     mod_nuovo = next((m for m in indice.values()
                       if os.path.normcase(m.percorso) == os.path.normcase(os.path.abspath(nuovo))),
                      None)
@@ -957,11 +1205,11 @@ def confronta_file(vecchio, nuovo, progetto=None):
         nome = f"{os.path.basename(vecchio)} → {nome}"
     confronti = [confronta_moduli(nome, mod_vecchio, mod_nuovo)]
     titolo = f"{os.path.relpath(vecchio)}  →  {os.path.relpath(nuovo)}"
-    return esegui_controlli(titolo, confronti, indice, cartella)
+    return esegui_controlli(titolo, confronti, indice, cartella, avanzamento)
 
 
-def confronta_cartelle(vecchia, nuova):
-    return confronta_insieme([vecchia], [nuova])
+def confronta_cartelle(vecchia, nuova, avanzamento=None):
+    return confronta_insieme([vecchia], [nuova], avanzamento=avanzamento)
 
 
 # nomi delle copie: "calcoli - Copia.py", "calcoli (2).py", "calcoli_vecchio.py", "calcoli_v3.py"…
@@ -1009,7 +1257,7 @@ def espandi(percorsi):
     return elenco, None
 
 
-def abbina(vecchi, nuovi, analisi, manuali=None):
+def abbina(vecchi, nuovi, analisi, manuali=None, stessa_struttura=True):
     """Per ogni file vecchio, il file nuovo che gli corrisponde.
     vecchi, nuovi: [(percorso, relativo)]; analisi(percorso) -> Modulo.
     Restituisce [(vecchio o None, nuovo o None, motivo)]."""
@@ -1031,8 +1279,8 @@ def abbina(vecchi, nuovi, analisi, manuali=None):
             coppie.append((p, scelto, "scelto da te"))
     per_rel = {r.replace("\\", "/").lower(): k for k, (_, r) in liberi.items()}
     ancora = []
-    for p, r in restanti:   # 2. stesso percorso nel progetto
-        k = per_rel.get(r.replace("\\", "/").lower())
+    for p, r in restanti:   # 2. stesso percorso nel progetto (solo se i vecchi sono un progetto)
+        k = per_rel.get(r.replace("\\", "/").lower()) if stessa_struttura else None
         if k is not None and k in liberi:
             coppie.append((p, prendi(liberi[k][0]), "stesso percorso"))
         else:
@@ -1076,7 +1324,7 @@ def candidati_per(rapporto, percorso_vecchio):
                   key=lambda x: (-x[0], x[1]))
 
 
-def confronta_insieme(vecchi, nuovi, progetto=None, manuali=None):
+def confronta_insieme(vecchi, nuovi, progetto=None, manuali=None, avanzamento=None):
     """Confronta file e cartelle in qualsiasi combinazione: una cartella o dei file vecchi
     (anche sparsi, con nomi come calcoli_vecchio.py) con la cartella del progetto o dei file nuovi.
     manuali: {file vecchio: file nuovo (o None)} per gli abbinamenti scelti a mano."""
@@ -1085,13 +1333,13 @@ def confronta_insieme(vecchi, nuovi, progetto=None, manuali=None):
     vecchi_assoluti = [p for p, _ in file_v]
     if radice_n:
         cartella = radice_n
-        indice = indicizza_cartella(radice_n, escludi=vecchi_assoluti)
+        indice = indicizza_cartella(radice_n, escludi=vecchi_assoluti, avanzamento=avanzamento)
     elif progetto:
         cartella = progetto
-        indice = indicizza_cartella(progetto, escludi=vecchi_assoluti)
+        indice = indicizza_cartella(progetto, escludi=vecchi_assoluti, avanzamento=avanzamento)
     else:
         cartella = os.path.commonpath([os.path.dirname(p) for p, _ in file_n])
-        indice = {}
+        indice = Indice(radice=cartella)
         for d in sorted({os.path.dirname(p) for p, _ in file_n}):
             for f in sorted(os.listdir(d)):
                 completo = os.path.join(d, f)
@@ -1127,7 +1375,8 @@ def confronta_insieme(vecchi, nuovi, progetto=None, manuali=None):
         not any(os.sep in r or "/" in r for _, r in file_v) and any(os.sep in r or "/" in r
                                                                     for _, r in file_n))
     confronti = []
-    for v, n, motivo in abbina(file_v, file_n, analisi, manuali):
+    segnala_avanzamento(avanzamento, "abbinamento", 0, len(file_v), "file vecchi e nuovi")
+    for v, n, motivo in abbina(file_v, file_n, analisi, manuali, stessa_struttura=not sciolti):
         if v is None and sciolti:
             continue
         mn = modulo_nuovo(n) if n else None
@@ -1147,10 +1396,21 @@ def confronta_insieme(vecchi, nuovi, progetto=None, manuali=None):
         else:
             nome = f"{rv} → {rn if rn else '?'}".replace("\\", "/")
         conf = confronta_moduli(nome, mv, mn)
-        conf.abbinamento = motivo
+        conf.abbinamento = motivo if (n is not None or sciolti) else "file rimosso"
         confronti.append(conf)
     confronti.sort(key=lambda c: (c.nuovo is None and c.vecchio is not None and sciolti, c.nome))
-    # funzioni spostate da un file all'altro
+    segna_spostamenti(confronti)
+    descrivi = (lambda ps, r: os.path.relpath(r) if r else
+                (os.path.relpath(ps[0]) if len(ps) == 1 else f"{len(ps)} file"))
+    titolo = f"{descrivi(vecchi, radice_v)}  →  {descrivi(nuovi, radice_n)}"
+    rapporto = esegui_controlli(titolo, confronti, indice, cartella, avanzamento)
+    rapporto.radice_nuova = radice_n or progetto or ""
+    rapporto.vecchi_sparsi = sciolti
+    return rapporto
+
+
+def segna_spostamenti(confronti):
+    """Una funzione rimossa da un file e aggiunta in un altro: forse è stata spostata."""
     for c1 in confronti:
         for v in c1.voci:
             if v.stato != "rimossa" or v.nota:
@@ -1165,13 +1425,60 @@ def confronta_insieme(vecchi, nuovi, progetto=None, manuali=None):
                         break
                 if v.nota:
                     break
-    descrivi = (lambda ps, r: os.path.relpath(r) if r else
-                (os.path.relpath(ps[0]) if len(ps) == 1 else f"{len(ps)} file"))
-    titolo = f"{descrivi(vecchi, radice_v)}  →  {descrivi(nuovi, radice_n)}"
-    rapporto = esegui_controlli(titolo, confronti, indice, cartella)
-    rapporto.radice_nuova = radice_n or progetto or ""
-    rapporto.vecchi_sparsi = sciolti
-    return rapporto
+
+
+def aggiorna_rapporto(rapporto, percorsi, avanzamento=None):
+    """Dopo aver cambiato alcuni file: rilegge solo quelli e ricontrolla loro e i file che li
+    importano, invece di rifare tutto il progetto. Restituisce un Rapporto nuovo."""
+    cambiati = {os.path.normcase(os.path.abspath(p)) for p in percorsi}
+    rianalizzati = {}
+
+    def nuovo_di(m):
+        if m is None or os.path.normcase(m.percorso) not in cambiati:
+            return m
+        chiave = os.path.normcase(m.percorso)
+        if chiave not in rianalizzati:
+            rianalizzati[chiave] = analizza(m.percorso, m.nome)
+        return rianalizzati[chiave]
+
+    segnala_avanzamento(avanzamento, "rilettura", 0, len(cambiati), "file cambiati")
+    indice = Indice(radice=getattr(rapporto.indice, "radice", None))
+    for k, m in rapporto.indice.items():
+        indice[k] = nuovo_di(m)
+    confronti = []
+    for conf in rapporto.confronti:
+        v, n = nuovo_di(conf.vecchio), nuovo_di(conf.nuovo)
+        if v is conf.vecchio and n is conf.nuovo:
+            confronti.append(conf)
+        else:
+            rifatto = confronta_moduli(conf.nome, v, n)
+            rifatto.abbinamento = conf.abbinamento
+            confronti.append(rifatto)
+    segna_spostamenti(confronti)
+    for m in indice.values():   # gli import risolti puntavano ai moduli di prima
+        m.__dict__.pop("_collegamenti", None)
+    da_rifare = set(cambiati)
+    for m in indice.values():
+        if m.albero is None:
+            continue
+        alias, importati = collegamenti_modulo(m, indice)
+        if any(os.path.normcase(x.percorso) in cambiati for x in alias.values()) or any(
+                os.path.normcase(x[0].percorso) in cambiati for x in importati.values()):
+            da_rifare.add(os.path.normcase(m.percorso))
+    problemi_moduli, fatti = {}, 0
+    for m in indice.values():
+        chiave = os.path.normcase(m.percorso)
+        if chiave in da_rifare or chiave not in rapporto.problemi_moduli:
+            segnala_avanzamento(avanzamento, "controlli", fatti, len(da_rifare),
+                                os.path.relpath(m.percorso, rapporto.cartella_controllata))
+            fatti += 1
+            problemi_moduli[chiave] = controlla_modulo(m, indice)
+        else:
+            problemi_moduli[chiave] = rapporto.problemi_moduli[chiave]
+    nuovo = unisci_problemi(rapporto.titolo, confronti, indice, rapporto.cartella_controllata,
+                            problemi_moduli)
+    nuovo.radice_nuova, nuovo.vecchi_sparsi = rapporto.radice_nuova, rapporto.vecchi_sparsi
+    return nuovo
 
 
 def copia_con_i_vecchi(rapporto):
@@ -1201,15 +1508,53 @@ def copia_con_i_vecchi(rapporto):
     return copia, mappa
 
 
-def esegui_controlli(titolo, confronti, indice, cartella):
-    problemi = []
-    for mod in indice.values():
-        problemi += controlla_modulo(mod, indice)
+def esegui_controlli(titolo, confronti, indice, cartella, avanzamento=None):
+    problemi_moduli = {}
+    for i, mod in enumerate(list(indice.values())):
+        if i % 10 == 0:
+            segnala_avanzamento(avanzamento, "controlli", i, len(indice),
+                                os.path.relpath(mod.percorso, cartella))
+        problemi_moduli[os.path.normcase(mod.percorso)] = controlla_modulo(mod, indice)
+    segnala_avanzamento(avanzamento, "controlli", len(indice), len(indice), "ultimi controlli")
+    return unisci_problemi(titolo, confronti, indice, cartella, problemi_moduli)
+
+
+def cartelle_vicine(confronti, indice, cartella):
+    """Le cartelle "del mio progetto": quella dei file nuovi confrontati (la radice del loro
+    progetto, se ha .git, pyproject.toml…) e i file che importano i file confrontati."""
+    nuovi = [c.nuovo for c in confronti if c.nuovo is not None]
+    if not nuovi:
+        return set(), set()
+    cartelle = set()
+    comune = os.path.commonpath([os.path.dirname(m.percorso) for m in nuovi])
+    radice = radice_di_progetto(comune, cartella)
+    cartelle.add(os.path.normcase(radice if radice and radice != cartella else comune))
+    confrontati = {os.path.normcase(m.percorso) for m in nuovi}
+    utenti = set()
+    for m in indice.values():
+        if m.albero is None:
+            continue
+        alias, importati = collegamenti_modulo(m, indice)
+        if any(os.path.normcase(x.percorso) in confrontati for x in alias.values()) or any(
+                os.path.normcase(x[0].percorso) in confrontati for x in importati.values()):
+            utenti.add(os.path.normcase(m.percorso))
+    return cartelle, utenti
+
+
+def unisci_problemi(titolo, confronti, indice, cartella, problemi_moduli):
+    problemi = [p for elenco in problemi_moduli.values() for p in elenco]
     segnalati = {(p.file, p.riga) for p in problemi}
     problemi += usi_da_verificare(confronti, indice, segnalati)
     problemi += controlla_numeri(numeri_cambiati(confronti), indice)
-    problemi.sort(key=lambda p: (ORDINE_GRAVITA[p.gravita], p.file, p.riga))
-    return Rapporto(titolo, confronti, problemi, len(indice), cartella, indice)
+    cartelle, utenti = cartelle_vicine(confronti, indice, cartella)
+    if cartelle:
+        for p in problemi:
+            completo = os.path.normcase(os.path.abspath(p.file))
+            p.vicino = completo in utenti or any(completo.startswith(c + os.sep) or completo == c
+                                                 for c in cartelle)
+    problemi.sort(key=lambda p: (not p.vicino, ORDINE_GRAVITA[p.gravita], p.file, p.riga))
+    return Rapporto(titolo, confronti, problemi, len(indice), cartella, indice,
+                    problemi_moduli=problemi_moduli)
 
 
 # ---------------------------------------------------------------- numeri cambiati
@@ -1278,7 +1623,7 @@ def controlla_numeri(cambi, indice):
             if riga not in righe:
                 righe.append(riga)
 
-        for nodo in ast.walk(mod.albero):
+        for nodo in mod.nodi:
             if isinstance(nodo, ast.Constant):
                 valore = nodo.value
                 for n in qui:
@@ -1448,9 +1793,11 @@ def elimina_entita(mod, f):
 def errore_sintassi(righe, percorso="<file>"):
     """Il messaggio dell'errore di sintassi che avrebbe il file con queste righe, o None."""
     try:
-        ast.parse("\n".join(righe), filename=percorso)
-    except SyntaxError as e:
-        return f"riga {e.lineno}: {e.msg}"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ast.parse("\n".join(righe), filename=percorso)
+    except (SyntaxError, ValueError) as e:
+        return f"riga {getattr(e, 'lineno', '?')}: {getattr(e, 'msg', e)}"
     return None
 
 
@@ -1663,7 +2010,7 @@ def collegamenti_modulo(mod, indice):
     if hasattr(mod, "_collegamenti"):
         return mod._collegamenti
     alias, importati = {}, {}
-    for n in ast.walk(mod.albero):
+    for n in mod.nodi:
         if isinstance(n, ast.ImportFrom):
             sorgente = risolvi_modulo(n.module or "", mod, indice, n.level)
             if sorgente is None:
@@ -1796,13 +2143,13 @@ def trova_riferimenti(indice, mod_def, f):
             for usato, come_alias in ((locale, False), (altro_nome, True)):
                 if not usato:
                     continue
-                for n in ast.walk(mod.albero):
+                for n in mod.nodi:
                     if isinstance(n, ast.Name) and n.id == usato and isinstance(n.ctx, ast.Load) \
                             and (not legato_localmente(n, usato) or importato_qui(mod, n, usato)):
                         da_nodo(mod, n, "uso", certezza if not come_alias else CERTO,
                                 f"si chiama '{usato}' in questo file" if come_alias else "",
                                 alias=come_alias)
-            for n in ast.walk(mod.albero):
+            for n in mod.nodi:
                 if isinstance(n, ast.Attribute) and n.attr == nome:
                     m = modulo_dell_espressione(n.value, alias, indice)
                     if m is not None and stesso_file(m, mod_def):
@@ -1838,7 +2185,7 @@ def trova_riferimenti(indice, mod_def, f):
         classe_qui = stesso_file(mod, mod_def) or any(
             originale == nome_classe and stesso_file(s, mod_def)
             for s, originale, _, _ in importati.values())
-        for n in ast.walk(mod.albero):
+        for n in mod.nodi:
             if not (isinstance(n, ast.Attribute) and n.attr == nome):
                 continue
             base = n.value
@@ -1878,7 +2225,7 @@ def membri_basi(mod, nodo_classe, visti=None):
             continue
         visti.add(nome)
         risultato.add(nome)
-        for n in ast.walk(mod.albero):
+        for n in mod.nodi:
             if isinstance(n, ast.ClassDef) and nome_qualificato_classe(n) == nome:
                 risultato |= membri_basi(mod, n, visti)
     return risultato
@@ -1999,7 +2346,6 @@ def rinomine_parametri(vecchi, nuovi):
 def riscrivi_argomenti(mod, call, vecchi, nuovi, valori):
     """Gli argomenti della chiamata adattati alla firma nuova: (lista di testi, None)
     oppure (None, motivo) se non si può fare da soli."""
-    sorgente = "\n".join(mod.righe)
     if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
         return None, "usa *argomenti o **argomenti: va controllata a mano"
     if any(isinstance(a, ast.GeneratorExp) for a in call.args):
@@ -2008,7 +2354,7 @@ def riscrivi_argomenti(mod, call, vecchi, nuovi, valori):
     nuovi_nomi = set(nuovi.posizionali + nuovi.solo_nome)
     valori_passati, ordine, extra = {}, [], []
     for i, a in enumerate(call.args):
-        testo_a = ast.get_source_segment(sorgente, a)
+        testo_a = segmento(mod.righe, a)
         if i < len(vecchi.posizionali):
             nome = rinomine.get(vecchi.posizionali[i], vecchi.posizionali[i])
             if nome in nuovi_nomi:
@@ -2019,7 +2365,7 @@ def riscrivi_argomenti(mod, call, vecchi, nuovi, valori):
     for k in call.keywords:
         nome = rinomine.get(k.arg, k.arg)
         if nome in nuovi_nomi or nuovi.var_nome:
-            valori_passati[nome] = (ast.get_source_segment(sorgente, k.value), False)
+            valori_passati[nome] = (segmento(mod.righe, k.value), False)
             ordine.append(nome)
     for nome in nuovi.richiesti + nuovi.richiesti_nome:
         if nome not in valori_passati:
@@ -2089,7 +2435,7 @@ def piano_adatta_chiamate(indice, mod_def, f_nuova, vecchi, valori=None):
 
 def nodo_di(mod, f):
     """Il nodo ast di una voce (def, class o assegnazione)."""
-    for n in ast.walk(mod.albero):
+    for n in mod.nodi:
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
                 and n.lineno == f.riga and n.name == f.nome_breve:
             return n
@@ -2118,7 +2464,7 @@ def nomi_usati(mod, f):
 
 def testo_import(mod, nome):
     """L'istruzione import che nel file definisce `nome` (solo quel nome), o None."""
-    for stmt in ast.walk(mod.albero):
+    for stmt in mod.nodi:
         if isinstance(stmt, ast.Import):
             for a in stmt.names:
                 if (a.asname or a.name.split(".")[0]) == nome:
@@ -2466,7 +2812,13 @@ def testo(rapporto, colori=False, diff=False, solo_differenze=False):
     righe.append(c("1", "=" * 78))
     if not rapporto.problemi:
         righe.append(c("32", "Nessun problema trovato."))
+    separato = False
     for p in rapporto.problemi:
+        if not p.vicino and not separato:
+            altri = sum(1 for q in rapporto.problemi if not q.vicino)
+            righe += ["", c("1", f"--- {altri} nei file della cartella che non c'entrano con quelli "
+                                 f"confrontati ---")]
+            separato = True
         righe.append(f"{c(COLORI_GRAVITA[p.gravita], p.gravita.ljust(13))} {p.file}:{p.riga}")
         righe.append(f"{' ' * 14}{p.messaggio}")
     return "\n".join(righe)

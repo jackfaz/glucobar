@@ -82,6 +82,7 @@ class Finestra:
         self.abbinamenti = {}        # file vecchio -> file nuovo scelto a mano (o None)
         self.conf_scelto = None
         self.modo_insieme = False
+        self.lavoro = None   # confronto o aggiornamento in sottofondo
         salvate = self._leggi_impostazioni() if not (vecchio and nuovo) else {}
         self.var_vecchio = tk.StringVar(value=vecchio or salvate.get("vecchio", ""))
         self.var_nuovo = tk.StringVar(value=nuovo or salvate.get("nuovo", ""))
@@ -104,6 +105,14 @@ class Finestra:
 
         alto = ttk.Frame(self.r, padding=(8, 8, 8, 4))
         alto.pack(fill="x")
+        self.alto = alto
+        self.cornice_lavoro = ttk.Frame(self.r)
+        self.barra_lavoro = ttk.Progressbar(self.cornice_lavoro, mode="determinate", length=320)
+        self.barra_lavoro.pack(side="left")
+        ttk.Button(self.cornice_lavoro, text="Ferma il confronto",
+                   command=self.ferma_lavoro).pack(side="left", padx=6)
+        self.testo_lavoro = ttk.Label(self.cornice_lavoro, text="", foreground="#555")
+        self.testo_lavoro.pack(side="left", fill="x")
         for riga, (etichetta, var) in enumerate((("Vecchio (funzionava):", self.var_vecchio),
                                                  ("Nuovo:", self.var_nuovo))):
             ttk.Label(alto, text=etichetta).grid(row=riga, column=0, sticky="w", padx=(0, 6))
@@ -122,8 +131,9 @@ class Finestra:
                        "abbinato al file nuovo giusto. Nuovo: la cartella del progetto (o dei file). "
                        "Progetto: serve solo se il nuovo sono file singoli, per cercare anche nelle "
                        "sottocartelle.").grid(row=3, column=0, columnspan=4, sticky="w")
-        ttk.Button(alto, text="Confronta (F5)", style="Grande.TButton",
-                   command=self.confronta).grid(row=0, column=4, rowspan=3, padx=(10, 4), sticky="ns")
+        self.b_confronta = ttk.Button(alto, text="Confronta (F5)", style="Grande.TButton",
+                                      command=self.confronta)
+        self.b_confronta.grid(row=0, column=4, rowspan=3, padx=(10, 4), sticky="ns")
         ttk.Checkbutton(alto, text="solo le differenze", variable=self.var_solo,
                         command=self._riempi_albero).grid(row=0, column=5, rowspan=3, padx=6)
         alto.columnconfigure(1, weight=1)
@@ -149,10 +159,17 @@ class Finestra:
         for stato, colore in COLORI_STATO.items():
             self.albero.tag_configure(stato, foreground=colore)
         self.albero.tag_configure("file", font=("TkDefaultFont", 10, "bold"))
-        self.problemi = self._albero(self.schede, ("gravita", "dove", "messaggio"),
+        scheda_problemi = ttk.Frame(self.schede)
+        self.var_vicini = tk.BooleanVar(value=True)
+        self.c_vicini = ttk.Checkbutton(scheda_problemi, variable=self.var_vicini,
+                                        text="solo il mio progetto (e i file che usano quelli "
+                                             "confrontati)", command=self._riempi_problemi)
+        self.c_vicini.pack(anchor="w")
+        self.problemi = self._albero(scheda_problemi, ("gravita", "dove", "messaggio"),
                                      (("#0", "", 0), ("gravita", "Gravità", 120),
                                       ("dove", "Dove", 280), ("messaggio", "Problema", 600)))
-        self.schede.add(self.problemi.master, text="Problemi")
+        self.problemi.master.pack(fill="both", expand=True)
+        self.schede.add(scheda_problemi, text="Problemi")
         self.problemi.bind("<Double-1>", self._apri_problema)
         self.problemi.bind("<Return>", self._apri_problema)
         for gravita, colore in COLORI_GRAVITA.items():
@@ -355,7 +372,10 @@ class Finestra:
 
     # ------------------------------------------------------------ confronto
 
-    def confronta(self, mantieni=False, poi=None):
+    def confronta(self, mantieni=False, poi=None, dopo=None):
+        """Confronta da capo, in sottofondo: la finestra resta usabile e si può fermare."""
+        if self.lavoro is not None:
+            return
         vecchi, nuovi = self._percorsi(self.var_vecchio), self._percorsi(self.var_nuovo)
         if not vecchi or not nuovi:
             messagebox.showinfo("Confronta", "Scegli prima il vecchio e il nuovo.")
@@ -365,28 +385,117 @@ class Finestra:
                 messagebox.showerror("Confronta", f"Non trovo:\n{p}")
                 return
         nuovo = nuovi[0]
-        prima = None
-        if mantieni and self.attuale:
-            conf, voce = self.attuale
-            prima = (conf.nome, (voce.nuova or voce.vecchia).nome, self.blocco)
-        self.var_stato.set("Confronto in corso…")
-        self.r.update_idletasks()
         progetto = self.var_progetto.get().strip() or None
         if progetto and not os.path.isdir(progetto):
             messagebox.showerror("Confronta", f"La cartella del progetto non esiste:\n{progetto}")
             return
-        try:
-            self.modo_insieme = not (len(vecchi) == len(nuovi) == 1 and os.path.isfile(vecchi[0])
-                                     and os.path.isfile(nuovo))
-            if self.modo_insieme:
-                self.rapporto = cp.confronta_insieme(vecchi, nuovi, progetto, self.abbinamenti)
-            else:
-                self.rapporto = cp.confronta_file(vecchi[0], nuovo, progetto)
-        except Exception as e:   # un file illeggibile non deve chiudere la finestra
-            messagebox.showerror("Confronta", f"Il confronto non è riuscito:\n{e}")
+        prima = self._posizione_attuale() if mantieni else None
+        modo_insieme = not (len(vecchi) == len(nuovi) == 1 and os.path.isfile(vecchi[0])
+                            and os.path.isfile(nuovo))
+        manuali = dict(self.abbinamenti)
+
+        def calcola(avanzamento):
+            if modo_insieme:
+                return cp.confronta_insieme(vecchi, nuovi, progetto, manuali, avanzamento)
+            return cp.confronta_file(vecchi[0], nuovo, progetto, avanzamento)
+
+        def fine(rapporto):
+            self.modo_insieme = modo_insieme
+            self._mostra_rapporto(rapporto, prima, poi, nuovo)
+            if dopo:
+                dopo()
+        self._in_sottofondo("Confronto", calcola, fine)
+
+    def aggiorna(self, percorsi, poi=None, messaggio=None):
+        """Dopo una modifica: rilegge solo i file cambiati (e ricontrolla chi li importa)."""
+        if self.rapporto is None:
+            self.confronta(mantieni=True, poi=poi)
             return
+        prima = self._posizione_attuale()
+        rapporto = self.rapporto
+
+        def fine(nuovo_rapporto):
+            self._mostra_rapporto(nuovo_rapporto, prima, poi, None)
+            if messaggio:
+                self.var_stato.set(messaggio)
+        self._in_sottofondo("Aggiornamento", lambda av: cp.aggiorna_rapporto(rapporto, percorsi, av),
+                            fine)
+
+    def _posizione_attuale(self):
+        if self.attuale:
+            conf, voce = self.attuale
+            return (conf.nome, (voce.nuova or voce.vecchia).nome, self.blocco)
+        return None
+
+    FASI = {"lettura": "Lettura dei file", "controlli": "Controlli", "abbinamento": "Abbinamento",
+            "rilettura": "Rilettura dei file cambiati"}
+
+    def _in_sottofondo(self, titolo, calcola, fine):
+        lavoro = {"stato": ("", 0, 0, ""), "risultato": None, "errore": None, "fermare": False,
+                  "finito": False}
+        self.lavoro = lavoro
+
+        def avanzamento(fase, fatto, totale, dettaglio):
+            if lavoro["fermare"]:
+                raise cp.Interrotto()
+            lavoro["stato"] = (fase, fatto, totale, dettaglio)
+
+        def corpo():
+            try:
+                lavoro["risultato"] = calcola(avanzamento)
+            except cp.Interrotto:
+                lavoro["errore"] = "fermato"
+            except Exception as e:   # un file strano non deve chiudere la finestra
+                import traceback
+                lavoro["errore"] = f"{e}\n\n{traceback.format_exc(limit=3)}"
+            finally:
+                lavoro["finito"] = True
+
+        self.titolo_lavoro = titolo
+        self.barra_lavoro.configure(value=0, maximum=1)
+        self.testo_lavoro.configure(text=f"{titolo} in corso…")
+        self.cornice_lavoro.pack(fill="x", padx=8, pady=(0, 4), after=self.alto)
+        self.var_stato.set(f"{titolo} in corso… (puoi fermarlo)")
+        self._aggiorna_pulsanti()
+        threading.Thread(target=corpo, daemon=True).start()
+        self.r.after(100, self._segui_lavoro, fine)
+
+    def _segui_lavoro(self, fine):
+        lavoro = self.lavoro
+        fase, fatto, totale, dettaglio = lavoro["stato"]
+        if totale:
+            self.barra_lavoro.configure(maximum=totale, value=fatto)
+            self.testo_lavoro.configure(text=f"{self.FASI.get(fase, fase)}: {fatto} di {totale}   "
+                                             f"{dettaglio}")
+        if not lavoro["finito"]:
+            self.r.after(100, self._segui_lavoro, fine)
+            return
+        self.lavoro = None
+        self.cornice_lavoro.pack_forget()
+        self._aggiorna_pulsanti()
+        if lavoro["errore"] == "fermato":
+            self.var_stato.set(f"{self.titolo_lavoro} fermato.")
+        elif lavoro["errore"]:
+            messagebox.showerror(self.titolo_lavoro, f"Non è riuscito:\n{lavoro['errore']}")
+            self.var_stato.set(f"{self.titolo_lavoro} non riuscito.")
+        else:
+            fine(lavoro["risultato"])
+
+    def ferma_lavoro(self):
+        if self.lavoro is not None:
+            self.lavoro["fermare"] = True
+            self.testo_lavoro.configure(text="Mi fermo…")
+
+    def aspetta(self):
+        """Aspetta che il lavoro in sottofondo finisca (per le prove automatiche)."""
+        while self.lavoro is not None:
+            self.r.update()
+            time.sleep(0.02)
+
+    def _mostra_rapporto(self, rapporto, prima, poi, nuovo):
+        self.rapporto = rapporto
         if not self.var_comando.get().strip():
-            radice = self.rapporto.radice_nuova or (nuovo if os.path.isdir(nuovo) else "")
+            radice = rapporto.radice_nuova or (nuovo if nuovo and os.path.isdir(nuovo) else "")
             if radice:
                 principale = next((n for n in ("main.py", "app.py", "__main__.py")
                                    if os.path.exists(os.path.join(radice, n))), "main.py")
@@ -396,11 +505,14 @@ class Finestra:
         self._salva_impostazioni()
         self._riempi_albero()
         self._riempi_problemi()
-        errori = sum(1 for p in self.rapporto.problemi if p.gravita == cp.ERRORE)
-        cambiate = sum(1 for c in self.rapporto.confronti for v in c.voci if v.stato != "uguale")
+        vicini = [p for p in rapporto.problemi if p.vicino]
+        errori = sum(1 for p in vicini if p.gravita == cp.ERRORE)
+        cambiate = sum(1 for c in rapporto.confronti for v in c.voci if v.stato != "uguale")
+        lontani = len(rapporto.problemi) - len(vicini)
         self.var_stato.set(f"{cambiate} voci cambiate, {errori} errori, "
-                           f"{len(self.rapporto.problemi) - errori} cose da verificare "
-                           f"({self.rapporto.file_controllati} file controllati).")
+                           f"{len(vicini) - errori} cose da verificare nel tuo progetto "
+                           f"({rapporto.file_controllati} file controllati"
+                           f"{f', altri {lontani} problemi in file che non c’entrano' if lontani else ''}).")
         if poi and self._seleziona(*poi):
             pass
         elif prima and self._seleziona(*prima[:2]):
@@ -450,12 +562,19 @@ class Finestra:
 
     def _riempi_problemi(self):
         self.problemi.delete(*self.problemi.get_children())
+        if not self.rapporto:
+            return
+        solo_vicini = self.var_vicini.get()
+        mostrati = [p for p in self.rapporto.problemi if p.vicino or not solo_vicini]
         for i, p in enumerate(self.rapporto.problemi):
-            self.problemi.insert("", "end", iid=str(i), tags=(p.gravita,),
-                                 values=(p.gravita, f"{p.file}:{p.riga}", p.messaggio))
-        errori = sum(1 for p in self.rapporto.problemi if p.gravita == cp.ERRORE)
-        self.schede.tab(1, text=f"Problemi ({errori} errori, "
-                                f"{len(self.rapporto.problemi) - errori} da verificare)")
+            if p.vicino or not solo_vicini:
+                self.problemi.insert("", "end", iid=str(i), tags=(p.gravita,),
+                                     values=(p.gravita, f"{p.file}:{p.riga}", p.messaggio))
+        lontani = sum(1 for p in self.rapporto.problemi if not p.vicino)
+        self.c_vicini.configure(text=f"solo il mio progetto (e i file che usano quelli confrontati)"
+                                     f"{f': nascosti {lontani} problemi di altri file' if lontani and solo_vicini else ''}")
+        errori = sum(1 for p in mostrati if p.gravita == cp.ERRORE)
+        self.schede.tab(1, text=f"Problemi ({errori} errori, {len(mostrati) - errori} da verificare)")
 
     def _seleziona(self, nome_file, nome_voce):
         """Seleziona una voce nell'albero (anche se il filtro la nasconde). True se c'è."""
@@ -682,6 +801,15 @@ class Finestra:
         stato(self.b_rinomina, bool(nel_progetto and fn and fn.inizio))
         stato(self.b_adatta, bool(v is not None and v.stato == "firma" and fv.parametri is not None
                                   and fn.parametri is not None))
+        if self.lavoro is not None:   # mentre confronta o aggiorna non si cambia niente
+            for b in (self.b_blocco_nuovo, self.b_blocco_vecchio, self.b_tutta_nuovo,
+                      self.b_tutta_vecchio, self.b_elimina, self.b_mod_nuovo, self.b_mod_vecchio,
+                      self.b_annulla, self.b_collegamenti, self.b_rinomina, self.b_adatta,
+                      self.b_abbina, self.b_confronta, self.b_esegui_n, self.b_esegui_v):
+                stato(b, False)
+        elif self.processo is None:
+            for b in (self.b_confronta, self.b_esegui_n, self.b_esegui_v):
+                stato(b, True)
         if v is not None and v.stato == "rimossa":
             self.b_tutta_nuovo.configure(text="Rimetti nel nuovo  →")
         else:
@@ -707,8 +835,8 @@ class Finestra:
             messagebox.showerror("Salvataggio", f"Non riesco a salvare:\n{e}")
             return False
         self.annulla_pila.append(([(mod.percorso, prima)], descrizione))
-        self.confronta(mantieni=True)
-        self.var_stato.set(f"{descrizione}: salvato {mod.percorso}  (copia di sicurezza in {copia})")
+        self.aggiorna([mod.percorso], messaggio=f"{descrizione}: salvato {mod.percorso}  "
+                                                f"(copia di sicurezza in {copia})")
         return True
 
     def _prova(self, azione):
@@ -931,9 +1059,10 @@ class Finestra:
                 return
             finestra.destroy()
             self.annulla_pila.append((prima, piano.titolo))
-            self.confronta(mantieni=True, poi=poi)
-            self.var_stato.set(f"{piano.titolo}: cambiati {len(da_fare)} punti in {len(prima)} file "
-                               f"(copie di sicurezza in .confronta_backup/; Annulla torna indietro)")
+            self.aggiorna([p for p, _ in prima], poi=poi,
+                          messaggio=f"{piano.titolo}: cambiati {len(da_fare)} punti in {len(prima)} "
+                                    f"file (copie di sicurezza in .confronta_backup/; Annulla torna "
+                                    f"indietro)")
 
         ttk.Button(pulsanti, text="Applica", command=applica).pack(side="right", padx=4)
         ttk.Button(pulsanti, text="Chiudi senza cambiare", command=finestra.destroy).pack(side="right")
@@ -990,7 +1119,7 @@ class Finestra:
         editor.focus_set()
 
     def annulla(self):
-        if not self.annulla_pila:
+        if not self.annulla_pila or self.lavoro is not None:
             return
         file, descrizione = self.annulla_pila.pop()
         for percorso, contenuto in file:
@@ -1000,8 +1129,7 @@ class Finestra:
             except OSError as e:
                 messagebox.showerror("Annulla", f"Non riesco a ripristinare {percorso}:\n{e}")
                 return
-        self.confronta(mantieni=True)
-        self.var_stato.set(f"Annullato: {descrizione}")
+        self.aggiorna([p for p, _ in file], messaggio=f"Annullato: {descrizione}")
 
     # ------------------------------------------------------------ problemi e salti
 
@@ -1063,10 +1191,11 @@ class Finestra:
         if not comando or not percorsi:
             messagebox.showinfo("Esegui", "Scrivi il comando (es. python main.py) e scegli i file.")
             return
+        if self.lavoro is not None:
+            return
         if not self.rapporto:
-            self.confronta()
-            if not self.rapporto:
-                return
+            self.confronta(dopo=lambda: self.esegui(quale))
+            return
         self._pulisci_copia()
         try:
             cartella, file, mappa = cp.dove_eseguire(self.rapporto, quale, percorsi[0])

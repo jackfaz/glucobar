@@ -63,6 +63,35 @@ CARTELLE_IGNORATE = {".git", ".hg", ".svn", "__pycache__", "venv", ".venv", "env
                      "python_embeded", "python_embedded"}
 
 
+def relativo(percorso, base=None):
+    """Il percorso relativo, per mostrarlo. Su Windows tra dischi diversi (C: e H:) un percorso
+    relativo non esiste: allora quello completo."""
+    try:
+        return os.path.relpath(percorso, base) if base else os.path.relpath(percorso)
+    except ValueError:
+        return os.path.abspath(percorso)
+
+
+def dentro(percorso, cartella):
+    """True se il percorso sta nella cartella (o è la cartella), anche con dischi diversi."""
+    if not cartella:
+        return False
+    p = os.path.normcase(os.path.abspath(percorso))
+    c = os.path.normcase(os.path.abspath(cartella))
+    return p == c or p.startswith(c.rstrip("\\/") + os.sep)
+
+
+def comune(cartelle):
+    """La cartella comune a tutte, o None (es. su dischi diversi)."""
+    cartelle = [os.path.abspath(c) for c in cartelle]
+    if not cartelle:
+        return None
+    try:
+        return os.path.commonpath(cartelle)
+    except ValueError:
+        return None
+
+
 def moduli_standard():
     """I nomi dei moduli della libreria standard (math, types, json…): mai file del progetto."""
     if not hasattr(moduli_standard, "nomi"):
@@ -730,19 +759,19 @@ class Indice(dict):
 
     def prefisso(self, cartella):
         """Il nome con i punti di una cartella dentro la radice ("" per la radice, None fuori)."""
-        if not self.radice:
+        if not self.radice or not dentro(cartella, self.radice):
             return None
         rel = os.path.relpath(cartella, self.radice)
         if rel == ".":
             return ""
-        if rel.startswith(".."):
-            return None
         return rel.replace(os.sep, ".").replace("/", ".")
 
 
 def radice_di_progetto(cartella, limite):
     """La cartella più vicina che sembra la radice di un progetto (.git, pyproject.toml…)."""
     cache = radice_di_progetto.__dict__.setdefault("cache", {})
+    if limite and not dentro(cartella, limite):
+        limite = None
     chiave = (cartella, limite)
     if chiave not in cache:
         corrente, trovata = cartella, None
@@ -804,7 +833,7 @@ def risolvi_modulo(nome, mod, indice, livello=0):
     if nome in indice:
         return indice[nome]
     if not isinstance(indice, Indice):
-        indice = Indice(indice, radice=os.path.commonpath(
+        indice = Indice(indice, radice=comune(
             [os.path.dirname(m.percorso) for m in indice.values()]) if indice else None)
     per_ultimo, pacchetti, _ = indice.tabelle()
     # come Python: "import x" trova x in una cartella che sta nel percorso di ricerca, cioè la
@@ -817,14 +846,15 @@ def risolvi_modulo(nome, mod, indice, livello=0):
                 candidato = indice.get(f"{prefisso}.{nome}" if prefisso else nome)
                 if candidato is not None:
                     return candidato
-            elif not indice.radice and os.path.normcase(cartella) == os.path.normcase(
-                    os.path.dirname(mod.percorso)):
+            elif os.path.normcase(cartella) == os.path.normcase(os.path.dirname(mod.percorso)):
+                # fuori dalla cartella del progetto (anche su un altro disco): i file accanto
                 for k in per_ultimo.get(nome.rsplit(".", 1)[-1], []):
                     m = indice[k]
-                    if os.path.dirname(m.percorso) == cartella and \
-                            os.path.basename(m.percorso) != "__init__.py":
+                    if os.path.normcase(os.path.dirname(m.percorso)) == os.path.normcase(cartella) \
+                            and os.path.basename(m.percorso) != "__init__.py" and "." not in nome:
                         return m
-        if not indice.radice or os.path.normcase(cartella) == os.path.normcase(indice.radice):
+        if not indice.radice or not dentro(cartella, indice.radice) \
+                or os.path.normcase(cartella) == os.path.normcase(indice.radice):
             break
         sopra = os.path.dirname(cartella)
         if sopra == cartella:
@@ -914,7 +944,7 @@ def membri_classe(mod, nome_classe, visti=None):
 
 def controlla_modulo(mod, indice):
     problemi = []
-    nomefile = os.path.relpath(mod.percorso)
+    nomefile = relativo(mod.percorso)
 
     def segnala(gravita, riga, messaggio):
         problemi.append(Problema(gravita, nomefile, riga, messaggio))
@@ -1132,7 +1162,7 @@ def usi_da_verificare(confronti, indice, gia_segnalati):
     for mod in indice.values():
         if mod.albero is None:
             continue
-        nomefile = os.path.relpath(mod.percorso)
+        nomefile = relativo(mod.percorso)
         trovati = {}   # (nome, testo) -> righe
         for n in mod.nodi:
             if isinstance(n, ast.Attribute) and n.attr in cercati \
@@ -1204,7 +1234,7 @@ def confronta_file(vecchio, nuovo, progetto=None, avanzamento=None):
     if os.path.basename(vecchio) != nome:
         nome = f"{os.path.basename(vecchio)} → {nome}"
     confronti = [confronta_moduli(nome, mod_vecchio, mod_nuovo)]
-    titolo = f"{os.path.relpath(vecchio)}  →  {os.path.relpath(nuovo)}"
+    titolo = f"{relativo(vecchio)}  →  {relativo(nuovo)}"
     return esegui_controlli(titolo, confronti, indice, cartella, avanzamento)
 
 
@@ -1252,8 +1282,9 @@ def espandi(percorsi):
             elenco.append((p, None))
     sciolti = [p for p, r in elenco if r is None]
     if sciolti:
-        comune = os.path.commonpath([os.path.dirname(p) for p in sciolti])
-        elenco = [(p, r if r is not None else os.path.relpath(p, comune)) for p, r in elenco]
+        base = comune([os.path.dirname(p) for p in sciolti])
+        elenco = [(p, r if r is not None else (os.path.relpath(p, base) if base
+                                                else os.path.basename(p))) for p, r in elenco]
     return elenco, None
 
 
@@ -1338,24 +1369,42 @@ def confronta_insieme(vecchi, nuovi, progetto=None, manuali=None, avanzamento=No
         cartella = progetto
         indice = indicizza_cartella(progetto, escludi=vecchi_assoluti, avanzamento=avanzamento)
     else:
-        cartella = os.path.commonpath([os.path.dirname(p) for p, _ in file_n])
+        cartella = comune([os.path.dirname(p) for p, _ in file_n]) or os.path.dirname(file_n[0][0])
         indice = Indice(radice=cartella)
-        for d in sorted({os.path.dirname(p) for p, _ in file_n}):
-            for f in sorted(os.listdir(d)):
-                completo = os.path.join(d, f)
-                if f.endswith(".py") and os.path.isfile(completo) and os.path.normcase(completo) \
-                        not in {os.path.normcase(v) for v in vecchi_assoluti}:
-                    nome = nome_modulo_da_percorso(os.path.relpath(completo, cartella))
-                    indice[nome] = analizza(completo, nome)
     per_percorso = {os.path.normcase(m.percorso): m for m in indice.values()}
+    rel_n = dict(file_n)
+
+    def nome_per(p):
+        """Il nome di modulo per un file nuovo: dalla cartella del progetto se ci sta dentro,
+        altrimenti dalla cartella comune dei file scelti (anche su un altro disco)."""
+        rel = os.path.relpath(p, cartella) if dentro(p, cartella) else (
+            rel_n.get(p) or os.path.basename(p))
+        nome = nome_modulo_da_percorso(rel if rel.endswith(".py") else nome_base(rel))
+        n = 1
+        while nome in indice:   # stesso nome di un file del progetto: chiave diversa
+            n += 1
+            nome = f"_altro{n}.{nome.rsplit('.', 1)[-1]}"
+        return nome
 
     def modulo_nuovo(p):
         chiave = os.path.normcase(os.path.abspath(p))
         if chiave not in per_percorso:
-            rel = os.path.relpath(p, cartella)
-            nome = nome_modulo_da_percorso(rel if rel.endswith(".py") else nome_base(rel))
+            nome = nome_per(p)
             per_percorso[chiave] = indice[nome] = analizza(p, nome)
         return per_percorso[chiave]
+
+    # i file nuovi scelti e quelli accanto a loro fanno parte del progetto da controllare:
+    # così un file nuovo che usa le funzioni degli altri viene controllato con loro
+    vecchi_chiavi = {os.path.normcase(v) for v in vecchi_assoluti}
+    for d in sorted({os.path.dirname(p) for p, _ in file_n} if not radice_n else set()):
+        for f in sorted(os.listdir(d)):
+            completo = os.path.join(d, f)
+            if f.endswith(".py") and os.path.isfile(completo) \
+                    and os.path.normcase(completo) not in vecchi_chiavi:
+                rel_n.setdefault(completo, rel_n.get(completo) or f)
+                modulo_nuovo(completo)
+    for p, _ in file_n:
+        modulo_nuovo(p)
 
     cache_v = {}
 
@@ -1368,7 +1417,6 @@ def confronta_insieme(vecchi, nuovi, progetto=None, manuali=None, avanzamento=No
         return cache_v[chiave]
 
     rel_v = dict(file_v)
-    rel_n = dict(file_n)
     # file vecchi sparsi (non un progetto con le sue cartelle): i file nuovi senza un vecchio
     # non sono "file nuovi", sono solo il resto del progetto
     sciolti = radice_v is None or (
@@ -1377,15 +1425,15 @@ def confronta_insieme(vecchi, nuovi, progetto=None, manuali=None, avanzamento=No
     confronti = []
     segnala_avanzamento(avanzamento, "abbinamento", 0, len(file_v), "file vecchi e nuovi")
     for v, n, motivo in abbina(file_v, file_n, analisi, manuali, stessa_struttura=not sciolti):
-        if v is None and sciolti:
-            continue
+        if v is None and sciolti and radice_n:
+            continue   # il resto della cartella del progetto, non un file nuovo scelto
         mn = modulo_nuovo(n) if n else None
         if v is not None:
             nome_mod = mn.nome if mn else nome_modulo_da_percorso(nome_base(rel_v[v]))
             mv = analizza(v, nome_mod)
         else:
             mv = None
-        rn = (rel_n.get(n) or os.path.relpath(n, cartella)) if n else None
+        rn = (rel_n.get(n) or relativo(n, cartella)) if n else None
         rv = rel_v.get(v) if v else None
         if rv is not None and rn is not None and rv.replace("\\", "/") == rn.replace("\\", "/"):
             nome = rn.replace("\\", "/")
@@ -1397,14 +1445,23 @@ def confronta_insieme(vecchi, nuovi, progetto=None, manuali=None, avanzamento=No
             nome = f"{rv} → {rn if rn else '?'}".replace("\\", "/")
         conf = confronta_moduli(nome, mv, mn)
         conf.abbinamento = motivo if (n is not None or sciolti) else "file rimosso"
+        if v is None:
+            conf.abbinamento = "file nuovo: non c'è un file vecchio corrispondente"
         confronti.append(conf)
     confronti.sort(key=lambda c: (c.nuovo is None and c.vecchio is not None and sciolti, c.nome))
     segna_spostamenti(confronti)
-    descrivi = (lambda ps, r: os.path.relpath(r) if r else
-                (os.path.relpath(ps[0]) if len(ps) == 1 else f"{len(ps)} file"))
+    descrivi = (lambda ps, r: relativo(r) if r else
+                (relativo(ps[0]) if len(ps) == 1 else f"{len(ps)} file"))
     titolo = f"{descrivi(vecchi, radice_v)}  →  {descrivi(nuovi, radice_n)}"
     rapporto = esegui_controlli(titolo, confronti, indice, cartella, avanzamento)
-    rapporto.radice_nuova = radice_n or progetto or ""
+    # dove sta il programma nuovo (per eseguirlo): la cartella del progetto se contiene i file
+    # nuovi, altrimenti la cartella dei file nuovi
+    if radice_n:
+        rapporto.radice_nuova = radice_n
+    elif progetto and all(dentro(p, progetto) for p, _ in file_n):
+        rapporto.radice_nuova = progetto
+    else:
+        rapporto.radice_nuova = comune([os.path.dirname(p) for p, _ in file_n]) or ""
     rapporto.vecchi_sparsi = sciolti
     return rapporto
 
@@ -1470,7 +1527,7 @@ def aggiorna_rapporto(rapporto, percorsi, avanzamento=None):
         chiave = os.path.normcase(m.percorso)
         if chiave in da_rifare or chiave not in rapporto.problemi_moduli:
             segnala_avanzamento(avanzamento, "controlli", fatti, len(da_rifare),
-                                os.path.relpath(m.percorso, rapporto.cartella_controllata))
+                                relativo(m.percorso, rapporto.cartella_controllata))
             fatti += 1
             problemi_moduli[chiave] = controlla_modulo(m, indice)
         else:
@@ -1493,15 +1550,15 @@ def copia_con_i_vecchi(rapporto):
     shutil.copytree(radice, copia, ignore=ignora, dirs_exist_ok=True)
     mappa = {}
     for m in rapporto.indice.values():
-        rel = os.path.relpath(m.percorso, radice)
-        if not rel.startswith(".."):
+        if dentro(m.percorso, radice):
+            rel = os.path.relpath(m.percorso, radice)
             mappa[os.path.normcase(os.path.realpath(os.path.join(copia, rel)))] = m
     for conf in rapporto.confronti:
         if conf.vecchio is None or conf.nuovo is None:
             continue
-        rel = os.path.relpath(conf.nuovo.percorso, radice)
-        if rel.startswith(".."):
+        if not dentro(conf.nuovo.percorso, radice):
             continue
+        rel = os.path.relpath(conf.nuovo.percorso, radice)
         destinazione = os.path.join(copia, rel)
         shutil.copyfile(conf.vecchio.percorso, destinazione)
         mappa[os.path.normcase(os.path.realpath(destinazione))] = conf.vecchio
@@ -1513,7 +1570,7 @@ def esegui_controlli(titolo, confronti, indice, cartella, avanzamento=None):
     for i, mod in enumerate(list(indice.values())):
         if i % 10 == 0:
             segnala_avanzamento(avanzamento, "controlli", i, len(indice),
-                                os.path.relpath(mod.percorso, cartella))
+                                relativo(mod.percorso, cartella))
         problemi_moduli[os.path.normcase(mod.percorso)] = controlla_modulo(mod, indice)
     segnala_avanzamento(avanzamento, "controlli", len(indice), len(indice), "ultimi controlli")
     return unisci_problemi(titolo, confronti, indice, cartella, problemi_moduli)
@@ -1526,9 +1583,10 @@ def cartelle_vicine(confronti, indice, cartella):
     if not nuovi:
         return set(), set()
     cartelle = set()
-    comune = os.path.commonpath([os.path.dirname(m.percorso) for m in nuovi])
-    radice = radice_di_progetto(comune, cartella)
-    cartelle.add(os.path.normcase(radice if radice and radice != cartella else comune))
+    for base in ({comune([os.path.dirname(m.percorso) for m in nuovi])} - {None}
+                 or {os.path.dirname(m.percorso) for m in nuovi}):
+        radice = radice_di_progetto(base, cartella)
+        cartelle.add(os.path.normcase(radice if radice and radice != cartella else base))
     confrontati = {os.path.normcase(m.percorso) for m in nuovi}
     utenti = set()
     for m in indice.values():
@@ -1615,7 +1673,7 @@ def controlla_numeri(cambi, indice):
                if any(ambito in (None, os.path.normcase(mod.percorso)) for _, ambito in voci)}
         if not qui:
             continue
-        nomefile = os.path.relpath(mod.percorso)
+        nomefile = relativo(mod.percorso)
         trovati = {}   # (tipo, numero) -> righe
 
         def trova(tipo, n, riga):
@@ -2280,7 +2338,7 @@ def applica_piano(piano, scelti=None):
     for percorso, righe in nuovi.items():
         errore = errore_sintassi(righe, percorso)
         if errore:
-            raise ErroreModifica(f"{os.path.relpath(percorso)} avrebbe un errore di sintassi "
+            raise ErroreModifica(f"{relativo(percorso)} avrebbe un errore di sintassi "
                                  f"({errore}): niente è stato cambiato")
     prima = []
     for percorso, righe in nuovi.items():
@@ -2406,7 +2464,7 @@ def piano_adatta_chiamate(indice, mod_def, f_nuova, vecchi, valori=None):
     for r, call in chiamate_di(indice, mod_def, f_nuova):
         mod = r.mod
         argomenti, motivo = riscrivi_argomenti(mod, call, vecchi, nuovi, valori)
-        dove = f"{os.path.relpath(mod.percorso)}:{call.lineno}"
+        dove = f"{relativo(mod.percorso)}:{call.lineno}"
         if argomenti is None:
             piano.saltati.append((dove, motivo))
             continue
@@ -2716,7 +2774,7 @@ def spiega_esecuzione(es, rapporto):
             "codice fuori dalle funzioni" if funzione == "<module>" else f"'{funzione}'"
         testo_riga = mod.righe[riga - 1].strip() if 0 < riga <= len(mod.righe) else ""
         prefisso = "è successo in" if posizione == 0 else "chiamato da"
-        righe.append(f"{prefisso} {os.path.relpath(mod.percorso)}:{riga}, {nome}{stato}: {testo_riga}")
+        righe.append(f"{prefisso} {relativo(mod.percorso)}:{riga}, {nome}{stato}: {testo_riga}")
         if posizione >= 4:
             break
     return righe
@@ -2808,7 +2866,7 @@ def testo(rapporto, colori=False, diff=False, solo_differenze=False):
     errori = sum(1 for p in rapporto.problemi if p.gravita == ERRORE)
     righe.append(c("1", f"PROBLEMI TROVATI  ({errori} errori, {len(rapporto.problemi) - errori} "
                         f"altri; controllati {rapporto.file_controllati} file in "
-                        f"{os.path.relpath(rapporto.cartella_controllata)})"))
+                        f"{relativo(rapporto.cartella_controllata)})"))
     righe.append(c("1", "=" * 78))
     if not rapporto.problemi:
         righe.append(c("32", "Nessun problema trovato."))

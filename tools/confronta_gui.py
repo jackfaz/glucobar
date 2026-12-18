@@ -83,6 +83,7 @@ class Finestra:
         self.conf_scelto = None
         self.modo_insieme = False
         self.lavoro = None   # confronto o aggiornamento in sottofondo
+        self.risposte_progetto = {}   # file nuovi fuori dalla cartella Progetto: usarla o no
         salvate = self._leggi_impostazioni() if not (vecchio and nuovo) else {}
         self.var_vecchio = tk.StringVar(value=vecchio or salvate.get("vecchio", ""))
         self.var_nuovo = tk.StringVar(value=nuovo or salvate.get("nuovo", ""))
@@ -389,6 +390,22 @@ class Finestra:
         if progetto and not os.path.isdir(progetto):
             messagebox.showerror("Confronta", f"La cartella del progetto non esiste:\n{progetto}")
             return
+        if progetto and not any(cp.dentro(p, progetto) for p in nuovi):
+            chiave = (os.path.normcase(progetto), tuple(sorted(os.path.normcase(p) for p in nuovi)))
+            if chiave not in self.risposte_progetto:
+                risposta = messagebox.askyesnocancel(
+                    "Cartella del progetto",
+                    f"I file nuovi non sono dentro la cartella Progetto:\n{progetto}\n\n"
+                    f"Progetto serve a trovare altri file che usano i file nuovi. I file nuovi "
+                    f"tra loro (anche un file nuovo che usa le funzioni degli altri) vengono "
+                    f"controllati comunque.\n\n"
+                    f"Sì = confronta senza Progetto (più veloce)\n"
+                    f"No = controlla lo stesso anche tutta la cartella Progetto")
+                if risposta is None:
+                    return
+                self.risposte_progetto[chiave] = risposta
+            if self.risposte_progetto[chiave]:
+                progetto = None
         prima = self._posizione_attuale() if mantieni else None
         modo_insieme = not (len(vecchi) == len(nuovi) == 1 and os.path.isfile(vecchi[0])
                             and os.path.isfile(nuovo))
@@ -626,7 +643,7 @@ class Finestra:
         radice = self.rapporto.cartella_controllata
         for punteggio, percorso in candidati:
             albero.insert("", "end", iid=percorso, values=(f"{punteggio:.0%}",
-                                                          os.path.relpath(percorso, radice)))
+                                                          cp.relativo(percorso, radice)))
         attuale = conf.nuovo.percorso if conf.nuovo is not None else "nessuno"
         if albero.exists(attuale):
             albero.selection_set(attuale)
@@ -927,13 +944,13 @@ class Finestra:
         for i, r in enumerate(usi):
             cosa = r.tipo + ("" if r.certezza == cp.CERTO else f" ({r.certezza})")
             iid = albero.insert(radice, "end", text="", tags=(r.certezza,),
-                                values=(f"{os.path.relpath(r.mod.percorso)}:{r.riga}", cosa,
+                                values=(f"{cp.relativo(r.mod.percorso)}:{r.riga}", cosa,
                                         r.testo_riga.strip()))
             destinazioni[iid] = (r.mod.percorso, r.riga)
         radice = albero.insert("", "end", text=f"Cosa usa ({len(usati)})", open=True)
         for nome, m, g in usati:
             iid = albero.insert(radice, "end", text=nome,
-                                values=(f"{os.path.relpath(m.percorso)}:{g.riga}", cp.TIPI[g.tipo].strip()
+                                values=(f"{cp.relativo(m.percorso)}:{g.riga}", cp.TIPI[g.tipo].strip()
                                         or g.tipo, g.descrizione))
             destinazioni[iid] = (m.percorso, g.riga)
         albero.pack(fill="both", expand=True)
@@ -1021,7 +1038,7 @@ class Finestra:
             scelti[str(i)] = c.certezza != cp.INCERTO
             cosa = c.descrizione + ("" if c.certezza == cp.CERTO else f" — {c.certezza}")
             albero.insert("", "end", iid=str(i), tags=(c.certezza,),
-                          values=("✔" if scelti[str(i)] else "", f"{os.path.relpath(c.percorso)}:{c.riga}",
+                          values=("✔" if scelti[str(i)] else "", f"{cp.relativo(c.percorso)}:{c.riga}",
                                   cosa, c.prima, c.dopo))
 
         def cambia(iid):
@@ -1166,7 +1183,7 @@ class Finestra:
     def _mostra_contesto(self, mod, riga):
         """Una riga fuori dalle funzioni: si mostrano le righe intorno."""
         self.attuale = None
-        self.titolo.configure(text=f"{os.path.relpath(mod.percorso)}, riga {riga}")
+        self.titolo.configure(text=f"{cp.relativo(mod.percorso)}, riga {riga}")
         self.info.configure(text="Codice fuori dalle funzioni (import, variabili, avvio).")
         for t in (self.txt_v, self.txt_n):
             t.delete("1.0", "end")

@@ -4,6 +4,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "tools"))
@@ -842,6 +843,113 @@ class CartellaGrandeTest(unittest.TestCase):
         posizione = rapporto.problemi.index(rotto[0])
         self.assertTrue(all(p.vicino for p in rapporto.problemi[:posizione]))
         self.assertTrue(all(not p.vicino for p in rapporto.problemi[posizione:]))
+
+
+class DischiDiversiTest(unittest.TestCase):
+    """Come su Windows: file vecchi e nuovi su C:, cartella del progetto su H:. Tra dischi
+    diversi os.path.relpath e os.path.commonpath danno ValueError. Nel nuovo c'è anche un file
+    nuovo (server.py) che usa le funzioni degli altri file scelti."""
+
+    def setUp(self):
+        self.cartella = tempfile.TemporaryDirectory()
+        base = os.path.realpath(self.cartella.name)
+        self.c = os.path.join(base, "C")
+        self.h = os.path.join(base, "H")
+        file = {
+            "C/cens/char_sheet.py": "def scheda(nome):\n    return nome.upper()\n\n\n"
+                                    "def colori():\n    return ['rosso']\n",
+            "C/cens/compose_page.py": "def componi(pannelli):\n    return len(pannelli)\n",
+            "C/uncens/char_sheet.py": "def scheda(nome, stile):\n    return nome.upper() + stile\n",
+            "C/uncens/compose_page.py": "def componi(pannelli):\n    return len(pannelli)\n",
+            "C/uncens/server.py": "from char_sheet import scheda, colori\nimport compose_page\n\n\n"
+                                  "def avvia():\n    return scheda('eroe'), colori(), "
+                                  "compose_page.componi([1, 2])\n\n\navvia()\n",
+            "H/AI/altro/strumento.py": "import math\nprint(math.pi)\n",
+            "H/AI/altro/char_sheet.py": "def scheda():\n    return 0\n",
+        }
+        for nome, testo in file.items():
+            percorso = os.path.join(base, nome)
+            os.makedirs(os.path.dirname(percorso), exist_ok=True)
+            with open(percorso, "w", encoding="utf-8") as f:
+                f.write(testo)
+        self.vecchi = [os.path.join(self.c, "cens", n) for n in ("char_sheet.py", "compose_page.py")]
+        self.nuovi = [os.path.join(self.c, "uncens", n)
+                      for n in ("char_sheet.py", "compose_page.py", "server.py")]
+
+    def tearDown(self):
+        self.cartella.cleanup()
+
+    def disco(self, percorso):
+        percorso = os.path.abspath(percorso)
+        for nome, radice in (("C", self.c), ("H", self.h)):
+            if percorso == radice or percorso.startswith(radice + os.sep):
+                return nome
+        return "D"   # la cartella da cui si lancia il programma
+
+    def come_windows(self):
+        relpath, commonpath = os.path.relpath, os.path.commonpath
+
+        def finto_relpath(percorso, inizio=None):
+            if self.disco(percorso) != self.disco(inizio or os.getcwd()):
+                raise ValueError("path is on mount 'C:', start on mount 'H:'")
+            return relpath(percorso, inizio) if inizio else relpath(percorso)
+
+        def finto_commonpath(percorsi):
+            percorsi = list(percorsi)
+            if len({self.disco(p) for p in percorsi}) > 1:
+                raise ValueError("Paths don't have the same drive")
+            return commonpath(percorsi)
+        return mock.patch.multiple(os.path, relpath=finto_relpath, commonpath=finto_commonpath)
+
+    def test_file_su_c_e_progetto_su_h(self):
+        with self.come_windows():
+            rapporto = confronta_py.confronta_insieme(self.vecchi, self.nuovi,
+                                                      os.path.join(self.h, "AI"))
+            testo = confronta_py.testo(rapporto)
+            confronta_py.html_rapporto(rapporto)
+        nomi = {c.nome: c.abbinamento for c in rapporto.confronti}
+        self.assertEqual(nomi["server.py"], "file nuovo: non c'è un file vecchio corrispondente")
+        self.assertEqual(nomi["char_sheet.py"], "stesso nome")
+        errori = [p.messaggio for p in rapporto.problemi if p.gravita == confronta_py.ERRORE]
+        self.assertTrue(any("la chiamata 'scheda(...)' manca 'stile'" in e for e in errori), errori)
+        self.assertTrue(any("importa 'colori' da 'char_sheet', ma lì non esiste" in e
+                            for e in errori), errori)
+        self.assertEqual(rapporto.radice_nuova, os.path.join(self.c, "uncens"))
+        self.assertIn("server.py", testo)
+        server = [p for p in rapporto.problemi if p.file.endswith("server.py")]
+        self.assertTrue(server and all(p.vicino for p in server))
+        altro = [p for p in rapporto.problemi if "altro" in p.file]
+        self.assertTrue(all(not p.vicino for p in altro))
+
+    def test_collegamenti_e_rinomina_attraverso_i_file(self):
+        with self.come_windows():
+            rapporto = confronta_py.confronta_insieme(self.vecchi, self.nuovi,
+                                                      os.path.join(self.h, "AI"))
+            conf = next(c for c in rapporto.confronti if c.nome == "char_sheet.py")
+            usi = confronta_py.trova_riferimenti(rapporto.indice, conf.nuovo,
+                                                 conf.nuovo.funzioni["scheda"])
+            self.assertEqual(sorted((os.path.basename(r.mod.percorso), r.tipo) for r in usi),
+                             [("char_sheet.py", "definizione"), ("server.py", "chiamata"),
+                              ("server.py", "import")])
+            piano = confronta_py.piano_adatta_chiamate(
+                rapporto.indice, conf.nuovo, conf.nuovo.funzioni["scheda"],
+                conf.vecchio.funzioni["scheda"].parametri, {"stile": "'fumetto'"})
+            confronta_py.applica_piano(piano)
+        with open(self.nuovi[2], encoding="utf-8") as f:
+            self.assertIn("scheda('eroe', stile='fumetto')", f.read())
+
+    def test_esegue_il_vecchio_con_i_file_su_c(self):
+        with self.come_windows():
+            rapporto = confronta_py.confronta_insieme(self.vecchi, self.nuovi,
+                                                      os.path.join(self.h, "AI"))
+            cartella, _, mappa = confronta_py.dove_eseguire(rapporto, "vecchio", self.vecchi[0])
+        try:
+            self.assertTrue(os.path.exists(os.path.join(cartella, "server.py")))
+            with open(os.path.join(cartella, "char_sheet.py"), encoding="utf-8") as f:
+                self.assertIn("def colori", f.read())   # il vecchio al posto del nuovo
+        finally:
+            import shutil
+            shutil.rmtree(cartella)
 
 
 if __name__ == "__main__":

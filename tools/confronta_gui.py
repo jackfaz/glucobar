@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import confronta_py as cp  # noqa: E402
@@ -26,6 +26,7 @@ import confronta_py as cp  # noqa: E402
 COLORI_STATO = {"uguale": "#777777", "descrizione": "#0b5866", "modificata": "#8a6100",
                 "firma": "#7a1fa2", "valore": "#7a1fa2", "aggiunta": "#14622a",
                 "rimossa": "#b42318"}
+COLORI_CERTEZZA = {cp.CERTO: "#14622a", cp.PROBABILE: "#8a6100", cp.INCERTO: "#b42318"}
 COLORI_GRAVITA = {cp.ERRORE: "#b42318", cp.ATTENZIONE: "#8a6100", cp.VERIFICARE: "#0b5866"}
 IMPOSTAZIONI = os.path.join(os.path.expanduser("~"), ".confronta_py.json")
 GUIDA = """Come si usa
@@ -45,7 +46,14 @@ GUIDA = """Come si usa
    Con "Modifica" correggi a mano. Prima di ogni modifica il file viene copiato in
    .confronta_backup/ e "Annulla" (Ctrl+Z) torna indietro.
 
-5. In basso puoi eseguire il programma (es. python main.py): se si ferma con un errore,
+5. "Nel progetto" lavora su tutti i file collegati, cartelle e sottocartelle comprese:
+   Collegamenti = dove la funzione è usata e cosa usa; Rinomina ovunque = cambia il nome
+   anche negli import e nelle chiamate degli altri file; Adatta le chiamate = dopo aver
+   cambiato i parametri, sistema tutte le chiamate. Prima di salvare vedi l'elenco dei
+   punti e scegli quali cambiare. Copiando una funzione, se usa altre funzioni, costanti
+   o import che mancano, puoi copiarli insieme.
+
+6. In basso puoi eseguire il programma (es. python main.py): se si ferma con un errore,
    doppio clic sulla riga dell'errore per vedere quella funzione e cosa è cambiato.
 """
 
@@ -70,6 +78,8 @@ class Finestra:
         self.var_vecchio = tk.StringVar(value=vecchio or salvate.get("vecchio", ""))
         self.var_nuovo = tk.StringVar(value=nuovo or salvate.get("nuovo", ""))
         self.var_comando = tk.StringVar(value=comando or salvate.get("comando", ""))
+        self.var_progetto = tk.StringVar(value=salvate.get("progetto", "") if not (vecchio and nuovo)
+                                         else "")
         self.var_solo = tk.BooleanVar(value=True)
         self.var_stato = tk.StringVar(value="Scegli il vecchio e il nuovo, poi premi Confronta.")
         self._costruisci()
@@ -94,10 +104,16 @@ class Finestra:
                 row=riga, column=2, padx=2)
             ttk.Button(alto, text="Cartella…", command=lambda v=var: self._scegli(v, True)).grid(
                 row=riga, column=3, padx=2)
+        ttk.Label(alto, text="Progetto (facoltativo):").grid(row=2, column=0, sticky="w")
+        ttk.Entry(alto, textvariable=self.var_progetto).grid(row=2, column=1, sticky="ew", pady=2)
+        ttk.Button(alto, text="Cartella…",
+                   command=lambda: self._scegli(self.var_progetto, True)).grid(row=2, column=3, padx=2)
+        ttk.Label(alto, foreground="#777", text="con due file: la cartella in cui cercare chi li usa, "
+                  "sottocartelle comprese").grid(row=2, column=2, sticky="w")
         ttk.Button(alto, text="Confronta (F5)", style="Grande.TButton",
-                   command=self.confronta).grid(row=0, column=4, rowspan=2, padx=(10, 4), sticky="ns")
+                   command=self.confronta).grid(row=0, column=4, rowspan=3, padx=(10, 4), sticky="ns")
         ttk.Checkbutton(alto, text="solo le differenze", variable=self.var_solo,
-                        command=self._riempi_albero).grid(row=0, column=5, rowspan=2, padx=6)
+                        command=self._riempi_albero).grid(row=0, column=5, rowspan=3, padx=6)
         alto.columnconfigure(1, weight=1)
 
         verticale = ttk.PanedWindow(self.r, orient="vertical")
@@ -168,6 +184,15 @@ class Finestra:
         self.b_mod_nuovo.pack(side="left", padx=2)
         self.b_annulla = ttk.Button(barra3, text="Annulla (Ctrl+Z)", command=self.annulla)
         self.b_annulla.pack(side="left", padx=(12, 2))
+        barra4 = ttk.Frame(destra)
+        barra4.pack(fill="x", pady=(0, 4))
+        ttk.Label(barra4, text="Nel progetto:").pack(side="left")
+        self.b_collegamenti = ttk.Button(barra4, text="Collegamenti…", command=self._collegamenti)
+        self.b_collegamenti.pack(side="left", padx=2)
+        self.b_rinomina = ttk.Button(barra4, text="Rinomina ovunque…", command=self._rinomina)
+        self.b_rinomina.pack(side="left", padx=2)
+        self.b_adatta = ttk.Button(barra4, text="Adatta le chiamate…", command=self._adatta)
+        self.b_adatta.pack(side="left", padx=2)
         ttk.Label(destra, foreground="#777", wraplength=520, justify="left",
                   text="Sinistra = vecchio, destra = nuovo: le frecce dicono verso dove si copia. "
                        "Clicca su un blocco colorato per sceglierlo.").pack(fill="x")
@@ -288,7 +313,8 @@ class Finestra:
         try:
             with open(IMPOSTAZIONI, "w", encoding="utf-8") as f:
                 json.dump({"vecchio": self.var_vecchio.get(), "nuovo": self.var_nuovo.get(),
-                           "comando": self.var_comando.get()}, f)
+                           "comando": self.var_comando.get(),
+                           "progetto": self.var_progetto.get()}, f)
         except OSError:
             pass
 
@@ -303,7 +329,7 @@ class Finestra:
 
     # ------------------------------------------------------------ confronto
 
-    def confronta(self, mantieni=False):
+    def confronta(self, mantieni=False, poi=None):
         vecchio, nuovo = self.var_vecchio.get().strip(), self.var_nuovo.get().strip()
         if not vecchio or not nuovo:
             messagebox.showinfo("Confronta", "Scegli prima il vecchio e il nuovo.")
@@ -325,7 +351,11 @@ class Finestra:
             if os.path.isdir(nuovo):
                 self.rapporto = cp.confronta_cartelle(vecchio, nuovo)
             else:
-                self.rapporto = cp.confronta_file(vecchio, nuovo)
+                progetto = self.var_progetto.get().strip() or None
+                if progetto and not os.path.isdir(progetto):
+                    messagebox.showerror("Confronta", f"La cartella del progetto non esiste:\n{progetto}")
+                    return
+                self.rapporto = cp.confronta_file(vecchio, nuovo, progetto)
         except Exception as e:   # un file illeggibile non deve chiudere la finestra
             messagebox.showerror("Confronta", f"Il confronto non è riuscito:\n{e}")
             return
@@ -344,9 +374,11 @@ class Finestra:
         self.var_stato.set(f"{cambiate} voci cambiate, {errori} errori, "
                            f"{len(self.rapporto.problemi) - errori} cose da verificare "
                            f"({self.rapporto.file_controllati} file controllati).")
-        if prima and self._seleziona(*prima[:2]):
+        if poi and self._seleziona(*poi):
+            pass
+        elif prima and self._seleziona(*prima[:2]):
             self._scegli_blocco(prima[2])
-        elif not prima:
+        else:
             self._mostra_guida()
 
     def _riempi_albero(self):
@@ -569,6 +601,11 @@ class Finestra:
         stato(self.b_mod_nuovo, bool(fn and fn.inizio))
         stato(self.b_mod_vecchio, bool(fv and fv.inizio))
         stato(self.b_annulla, bool(self.annulla_pila))
+        nel_progetto = bool(v is not None and conf.nuovo is not None and (fn or fv).tipo != "modulo")
+        stato(self.b_collegamenti, nel_progetto)
+        stato(self.b_rinomina, bool(nel_progetto and fn and fn.inizio))
+        stato(self.b_adatta, bool(v is not None and v.stato == "firma" and fv.parametri is not None
+                                  and fn.parametri is not None))
         if v is not None and v.stato == "rimossa":
             self.b_tutta_nuovo.configure(text="Rimetti nel nuovo  →")
         else:
@@ -593,7 +630,7 @@ class Finestra:
         except OSError as e:
             messagebox.showerror("Salvataggio", f"Non riesco a salvare:\n{e}")
             return False
-        self.annulla_pila.append((mod.percorso, prima, descrizione))
+        self.annulla_pila.append(([(mod.percorso, prima)], descrizione))
         self.confronta(mantieni=True)
         self.var_stato.set(f"{descrizione}: salvato {mod.percorso}  (copia di sicurezza in {copia})")
         return True
@@ -627,12 +664,204 @@ class Finestra:
                                  f"suoi metodi.\nPer un metodo solo, sceglilo nell'elenco.\n\n"
                                  f"Continuare?"):
             return
-        if a_f is None:
-            risultato = self._prova(lambda: cp.inserisci_entita(da_mod, da_f, a_mod))
-        else:
-            risultato = self._prova(lambda: cp.sostituisci_entita(da_mod, da_f, a_mod, a_f))
+        try:
+            primo, _ = cp.piano_copia(da_mod, da_f, a_mod, a_f, con_dipendenze=False)
+            dopo = cp.rianalizza(a_mod, primo.righe_intere[a_mod.percorso])
+            voci, importi = cp.dipendenze_mancanti(da_mod, da_f, dopo)
+        except cp.ErroreModifica as e:
+            messagebox.showerror("Non si può fare", str(e))
+            return
+        con_dipendenze = False
+        if voci or importi:
+            elenco = "\n".join([f"  • {cp.TIPI[x.tipo]}{x.nome}" + (f" — {x.descrizione}" if
+                                                                    x.descrizione else "")
+                                for x in voci] + [f"  • {i}" for i in importi])
+            risposta = messagebox.askyesnocancel(
+                "Funzioni collegate",
+                f"'{da_f.nome}' usa anche queste cose, che nel {verso} non ci sono:\n\n{elenco}\n\n"
+                f"Sì = copia anche queste (al loro posto)\nNo = copia solo '{da_f.nome}'")
+            if risposta is None:
+                return
+            con_dipendenze = risposta
+        risultato = self._prova(lambda: cp.piano_copia(da_mod, da_f, a_mod, a_f, con_dipendenze))
         if risultato:
-            self._scrivi(a_mod, risultato, f"'{da_f.nome}' copiata nel {verso}")
+            piano, copiati = risultato
+            self._scrivi(a_mod, piano.righe_intere[a_mod.percorso],
+                         f"copiato nel {verso}: {', '.join(copiati)}")
+
+    # ------------------------------------------------------------ modifiche nel progetto
+
+    def _voce_nel_progetto(self):
+        """(modulo del nuovo, voce) su cui lavorare nel progetto nuovo."""
+        conf, v = self.attuale
+        f = v.nuova or v.vecchia
+        return conf.nuovo, f
+
+    def _collegamenti(self):
+        if not self.attuale:
+            return
+        mod, f = self._voce_nel_progetto()
+        try:
+            riferimenti = cp.trova_riferimenti(self.rapporto.indice, mod, f)
+            usati = cp.usati_da(self.rapporto.indice, mod, f) if f.nome in mod.funzioni else []
+        except Exception as e:   # un file strano non deve chiudere la finestra
+            messagebox.showerror("Collegamenti", f"Non riesco a cercare i collegamenti:\n{e}")
+            return
+        finestra = tk.Toplevel(self.r)
+        finestra.title(f"Collegamenti di {f.nome}")
+        finestra.geometry("1000x520")
+        albero = ttk.Treeview(finestra, columns=("dove", "cosa", "riga"), selectmode="browse")
+        for nome, testo, larghezza in (("#0", "", 200), ("dove", "Dove", 260), ("cosa", "Cosa", 160),
+                                       ("riga", "Riga di codice", 500)):
+            albero.heading(nome, text=testo, anchor="w")
+            albero.column(nome, width=larghezza, stretch=nome == "riga")
+        for certezza, colore in COLORI_CERTEZZA.items():
+            albero.tag_configure(certezza, foreground=colore)
+        destinazioni = {}
+        usi = [r for r in riferimenti if r.tipo != "definizione"]
+        radice = albero.insert("", "end", text=f"Dove viene usata ({len(usi)})", open=True)
+        for i, r in enumerate(usi):
+            cosa = r.tipo + ("" if r.certezza == cp.CERTO else f" ({r.certezza})")
+            iid = albero.insert(radice, "end", text="", tags=(r.certezza,),
+                                values=(f"{os.path.relpath(r.mod.percorso)}:{r.riga}", cosa,
+                                        r.testo_riga.strip()))
+            destinazioni[iid] = (r.mod.percorso, r.riga)
+        radice = albero.insert("", "end", text=f"Cosa usa ({len(usati)})", open=True)
+        for nome, m, g in usati:
+            iid = albero.insert(radice, "end", text=nome,
+                                values=(f"{os.path.relpath(m.percorso)}:{g.riga}", cp.TIPI[g.tipo].strip()
+                                        or g.tipo, g.descrizione))
+            destinazioni[iid] = (m.percorso, g.riga)
+        albero.pack(fill="both", expand=True)
+        ttk.Label(finestra, foreground="#777", padding=4,
+                  text="Doppio clic per andare a quel punto. Verde = sicuro, giallo = probabile, "
+                       "rosso = incerto (potrebbe essere un'altra cosa con lo stesso nome).").pack(fill="x")
+
+        def vai(_evento=None):
+            scelta = albero.selection()
+            if scelta and scelta[0] in destinazioni:
+                self.vai_a(*destinazioni[scelta[0]])
+        albero.bind("<Double-1>", vai)
+
+    def _rinomina(self):
+        if not self.attuale:
+            return
+        conf, v = self.attuale
+        mod, f = conf.nuovo, v.nuova
+        nuovo_nome = simpledialog.askstring(
+            "Rinomina ovunque", f"Nuovo nome per '{f.nome}'.\nCambia la definizione e tutti i punti "
+                                f"del progetto che la usano (vedrai l'elenco prima di salvare).",
+            initialvalue=f.nome_breve, parent=self.r)
+        if not nuovo_nome or nuovo_nome.strip() == f.nome_breve:
+            return
+        nuovo_nome = nuovo_nome.strip()
+        piano = self._prova(lambda: cp.piano_rinomina(self.rapporto.indice, mod, f, nuovo_nome))
+        if piano:
+            prefisso = f.nome.rpartition(".")[0]
+            self._anteprima(piano, poi=(conf.nome, f"{prefisso}.{nuovo_nome}" if prefisso
+                                        else nuovo_nome))
+
+    def _adatta(self):
+        if not self.attuale:
+            return
+        conf, v = self.attuale
+        vecchi, nuovi = v.vecchia.parametri, v.nuova.parametri
+        rinomine = cp.rinomine_parametri(vecchi, nuovi)
+        gia = {rinomine.get(n, n) for n in vecchi.posizionali + vecchi.solo_nome}
+        valori = {}
+        for nome in nuovi.richiesti + nuovi.richiesti_nome:
+            if nome in gia:
+                continue
+            valore = simpledialog.askstring(
+                "Parametro nuovo", f"'{v.nuova.nome}' ha il parametro nuovo obbligatorio '{nome}'.\n"
+                                   f"Che cosa passare nelle chiamate che già ci sono?\n"
+                                   f"(scrivilo come in Python: 20, None, \"testo\", self.{nome} …)",
+                initialvalue="None", parent=self.r)
+            if valore is None:
+                return
+            valori[nome] = valore.strip() or "None"
+        piano = self._prova(lambda: cp.piano_adatta_chiamate(self.rapporto.indice, conf.nuovo,
+                                                             v.nuova, vecchi, valori))
+        if piano is None:
+            return
+        if not piano.cambi and not piano.saltati:
+            messagebox.showinfo("Adatta le chiamate", "Nessuna chiamata da cambiare.")
+            return
+        self._anteprima(piano, poi=(conf.nome, v.nuova.nome))
+
+    def _anteprima(self, piano, poi=None):
+        """Mostra tutti i cambi, file per file, con una spunta; applica solo quelli spuntati."""
+        finestra = tk.Toplevel(self.r)
+        finestra.title(piano.titolo)
+        finestra.geometry("1200x600")
+        ttk.Label(finestra, padding=6, text=f"{piano.titolo}: {len(piano.cambi)} punti in "
+                  f"{len({c.percorso for c in piano.cambi})} file. Clic sulla colonna ✔ (o barra "
+                  f"spaziatrice) per togliere o rimettere un punto. Niente viene salvato finché "
+                  f"non premi Applica.").pack(fill="x")
+        cornice = ttk.Frame(finestra)
+        cornice.pack(fill="both", expand=True)
+        albero = ttk.Treeview(cornice, columns=("si", "dove", "cosa", "prima", "dopo"),
+                              show="headings", selectmode="browse")
+        for nome, testo, larghezza in (("si", "✔", 40), ("dove", "Dove", 220), ("cosa", "Cosa", 170),
+                                       ("prima", "Prima", 360), ("dopo", "Dopo", 360)):
+            albero.heading(nome, text=testo, anchor="w")
+            albero.column(nome, width=larghezza, stretch=nome in ("prima", "dopo"))
+        for certezza, colore in COLORI_CERTEZZA.items():
+            albero.tag_configure(certezza, foreground=colore)
+        barra = ttk.Scrollbar(cornice, orient="vertical", command=albero.yview)
+        albero.configure(yscrollcommand=barra.set)
+        albero.pack(side="left", fill="both", expand=True)
+        barra.pack(side="right", fill="y")
+        scelti = {}
+        for i, c in enumerate(piano.cambi):
+            scelti[str(i)] = c.certezza != cp.INCERTO
+            cosa = c.descrizione + ("" if c.certezza == cp.CERTO else f" — {c.certezza}")
+            albero.insert("", "end", iid=str(i), tags=(c.certezza,),
+                          values=("✔" if scelti[str(i)] else "", f"{os.path.relpath(c.percorso)}:{c.riga}",
+                                  cosa, c.prima, c.dopo))
+
+        def cambia(iid):
+            if iid in scelti:
+                scelti[iid] = not scelti[iid]
+                albero.set(iid, "si", "✔" if scelti[iid] else "")
+                conta.configure(text=f"{sum(scelti.values())} scelti")
+
+        def clic(evento):
+            if albero.identify_column(evento.x) == "#1":
+                cambia(albero.identify_row(evento.y))
+        albero.bind("<Button-1>", clic)
+        albero.bind("<space>", lambda e: cambia(albero.focus()))
+        if piano.saltati:
+            ttk.Label(finestra, foreground="#b42318", padding=(6, 4), justify="left",
+                      text="Da controllare a mano:\n" + "\n".join(f"  {d}: {m}" for d, m in
+                                                                piano.saltati)).pack(fill="x")
+        ttk.Label(finestra, foreground="#777", padding=(6, 2),
+                  text="Verde = sicuro. Giallo = probabile. Rosso = incerto (potrebbe essere un'altra "
+                       "cosa con lo stesso nome): non è spuntato, controllalo.").pack(fill="x")
+        pulsanti = ttk.Frame(finestra, padding=6)
+        pulsanti.pack(fill="x")
+        conta = ttk.Label(pulsanti, text=f"{sum(scelti.values())} scelti")
+        conta.pack(side="left")
+
+        def applica():
+            da_fare = [c for i, c in enumerate(piano.cambi) if scelti[str(i)]]
+            if not da_fare:
+                finestra.destroy()
+                return
+            try:
+                prima = cp.applica_piano(piano, da_fare)
+            except (cp.ErroreModifica, OSError) as e:
+                messagebox.showerror("Non si può fare", str(e), parent=finestra)
+                return
+            finestra.destroy()
+            self.annulla_pila.append((prima, piano.titolo))
+            self.confronta(mantieni=True, poi=poi)
+            self.var_stato.set(f"{piano.titolo}: cambiati {len(da_fare)} punti in {len(prima)} file "
+                               f"(copie di sicurezza in .confronta_backup/; Annulla torna indietro)")
+
+        ttk.Button(pulsanti, text="Applica", command=applica).pack(side="right", padx=4)
+        ttk.Button(pulsanti, text="Chiudi senza cambiare", command=finestra.destroy).pack(side="right")
+        return finestra
 
     def _elimina(self):
         if not self.attuale:
@@ -687,13 +916,14 @@ class Finestra:
     def annulla(self):
         if not self.annulla_pila:
             return
-        percorso, contenuto, descrizione = self.annulla_pila.pop()
-        try:
-            with open(percorso, "wb") as f:
-                f.write(contenuto)
-        except OSError as e:
-            messagebox.showerror("Annulla", f"Non riesco a ripristinare {percorso}:\n{e}")
-            return
+        file, descrizione = self.annulla_pila.pop()
+        for percorso, contenuto in file:
+            try:
+                with open(percorso, "wb") as f:
+                    f.write(contenuto)
+            except OSError as e:
+                messagebox.showerror("Annulla", f"Non riesco a ripristinare {percorso}:\n{e}")
+                return
         self.confronta(mantieni=True)
         self.var_stato.set(f"Annullato: {descrizione}")
 

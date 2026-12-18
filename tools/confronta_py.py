@@ -391,11 +391,14 @@ def conta_legami(albero):
     return conta
 
 
-def analizza(percorso, nome_modulo):
-    """Legge un file .py e ne ricava funzioni, classi e nomi definiti."""
+def analizza(percorso, nome_modulo, testo=None):
+    """Legge un file .py (o il testo dato) e ne ricava funzioni, classi e nomi definiti."""
     mod = Modulo(os.path.abspath(percorso), nome_modulo)
     try:
-        sorgente, mod.codifica, mod.a_capo, mod.finale_a_capo = leggi(percorso, dettagli=True)
+        if testo is None:
+            sorgente, mod.codifica, mod.a_capo, mod.finale_a_capo = leggi(percorso, dettagli=True)
+        else:
+            sorgente = testo
     except OSError as e:
         mod.errore = f"impossibile leggere il file: {e}"
         return mod
@@ -859,21 +862,23 @@ def nodo_della_funzione(mod, f):
 
 def usi_da_verificare(confronti, indice, gia_segnalati):
     """Dove compaiono ancora i nomi di funzioni rimosse o con una firma non più compatibile."""
-    cercati = {}   # nome breve -> (spiegazione, tipo, percorso del file che la definiva)
+    cercati = {}   # nome breve -> (spiegazione, tipo, percorso del file, parametri nuovi o None)
     for conf in confronti:
         sede = (conf.nuovo or conf.vecchio).percorso
         for v in conf.voci:
             if v.stato == "rimossa":
                 f, motivo = v.vecchia, f"'{v.vecchia.nome}' è stata rimossa da {conf.nome}" \
                     + (f", {v.nota}" if v.nota else "")
+                parametri = None
             elif v.stato == "firma" and not v.nota.startswith("compatibile") \
                     and v.nuova.tipo != "classe":
                 f, motivo = v.nuova, (f"la firma di '{v.nuova.nome}' è cambiata: "
                                       f"{firma_breve(v.vecchia)} → {firma_breve(v.nuova)}")
+                parametri = v.nuova.parametri
             else:
                 continue
             if not f.nome_breve.startswith("__") and f.tipo != "modulo":
-                cercati.setdefault(f.nome_breve, (motivo, f.tipo, sede))
+                cercati.setdefault(f.nome_breve, (motivo, f.tipo, sede, parametri))
     problemi = []
     for mod in indice.values():
         if mod.albero is None:
@@ -890,10 +895,19 @@ def usi_da_verificare(confronti, indice, gia_segnalati):
                 # un'altra funzione con lo stesso nome definita in questo file: non è lei
                 if mod.legami_modulo.get(nome) and mod.percorso != cercati[nome][2]:
                     continue
+                if legato_localmente(n, nome):   # una variabile o un parametro con lo stesso nome
+                    continue
             else:
                 continue
             if (nomefile, n.lineno) in gia_segnalati:
                 continue
+            parametri = cercati[nome][3]
+            if parametri is not None:
+                # firma cambiata: conta solo una chiamata che non va bene per la firma nuova
+                padre = getattr(n, "_padre", None)
+                if not (isinstance(padre, ast.Call) and padre.func is n) \
+                        or controlla_chiamata(padre, parametri) is None:
+                    continue
             righe = trovati.setdefault((nome, ast.unparse(n)), [])
             if n.lineno not in righe:
                 righe.append(n.lineno)
@@ -1130,9 +1144,10 @@ def controlla_aggiornato(mod):
                              f"programma: premi 'Confronta' per rileggerlo")
 
 
-def sostituisci_entita(da_mod, da_f, a_mod, a_f):
+def sostituisci_entita(da_mod, da_f, a_mod, a_f, verifica=True):
     """Mette in a_mod la versione di da_f al posto di a_f. Restituisce le righe nuove del file."""
-    controlla_aggiornato(a_mod)
+    if verifica:
+        controlla_aggiornato(a_mod)
     testo = sposta_rientro(testo_entita(da_mod, da_f), da_f.rientro, a_f.rientro)
     return a_mod.righe[:a_f.inizio - 1] + testo + a_mod.righe[a_f.fine:]
 
@@ -1156,9 +1171,10 @@ def applica_blocco(mod_v, fv, mod_n, fn, numero, verso="nuovo"):
     return mod_v, mod_v.righe[:fv.inizio - 1] + nuove + mod_v.righe[fv.fine:]
 
 
-def inserisci_entita(da_mod, da_f, a_mod):
+def inserisci_entita(da_mod, da_f, a_mod, verifica=True):
     """Copia in a_mod una voce che lì non c'è, nella stessa posizione che ha in da_mod."""
-    controlla_aggiornato(a_mod)
+    if verifica:
+        controlla_aggiornato(a_mod)
     testo = testo_entita(da_mod, da_f)
     genitore = da_f.nome.rpartition(".")[0]
     fratelli = sorted((f for f in da_mod.funzioni.values()
@@ -1255,6 +1271,771 @@ def trova_voce(rapporto, percorso, nome):
                     if (v.nuova or v.vecchia).nome == nome:
                         return conf, v
     return None, None
+
+
+# ---------------------------------------------------------------- modifiche collegate
+
+CERTO, PROBABILE, INCERTO = "certo", "probabile", "incerto"
+
+
+@dataclass
+class Riferimento:
+    """Un punto del progetto in cui compare il nome di una funzione, classe o costante."""
+    mod: object
+    riga: int
+    colonna: int       # in caratteri, dove inizia il nome
+    lunghezza: int
+    tipo: str          # definizione, import, chiamata, uso, testo
+    certezza: str      # certo, probabile, incerto
+    nodo: object = None
+    nota: str = ""
+    alias: bool = False   # usata con un altro nome (import ... as): non si rinomina
+
+    @property
+    def testo_riga(self):
+        return self.mod.righe[self.riga - 1] if 0 < self.riga <= len(self.mod.righe) else ""
+
+
+@dataclass
+class Cambio:
+    """Sostituisce il testo da (riga, colonna) a (riga_fine, colonna_fine) con `testo`."""
+    percorso: str
+    riga: int
+    colonna: int
+    riga_fine: int
+    colonna_fine: int
+    testo: str
+    descrizione: str
+    certezza: str = CERTO
+    prima: str = ""
+    dopo: str = ""
+
+
+@dataclass
+class Piano:
+    """Un insieme di cambi su più file, da guardare prima e poi applicare tutti insieme."""
+    titolo: str
+    cambi: list = field(default_factory=list)
+    moduli: dict = field(default_factory=dict)     # percorso -> Modulo
+    righe_intere: dict = field(default_factory=dict)  # percorso -> righe nuove (file riscritti)
+    saltati: list = field(default_factory=list)    # (file:riga, motivo) non cambiati
+
+
+def colonna_caratteri(riga, col_byte):
+    """ast conta le colonne in byte UTF-8: qui servono i caratteri (le lettere accentate!)."""
+    return len(riga.encode("utf-8")[:col_byte].decode("utf-8", "replace"))
+
+
+def cerca_parola(mod, da_riga, a_riga, parola, dopo=None):
+    """Prima posizione (riga, colonna) di `parola` intera tra due righe, dopo il testo `dopo`."""
+    schema = re.compile(rf"(?<![\w.]){re.escape(parola)}(?!\w)")
+    partito = dopo is None
+    for n in range(da_riga, a_riga + 1):
+        testo = mod.righe[n - 1]
+        inizio = 0
+        if not partito:
+            trovato = re.search(dopo, testo)
+            if not trovato:
+                continue
+            partito, inizio = True, trovato.end()
+        m = schema.search(testo, inizio)
+        if m:
+            return n, m.start()
+    return None
+
+
+def locali_di(funzione):
+    """Nomi locali di una funzione (parametri e assegnazioni), senza quelli dichiarati global."""
+    if hasattr(funzione, "_locali"):
+        return funzione._locali
+    nomi, globali = set(), set()
+    if isinstance(funzione, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        a = funzione.args
+        nomi |= {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs}
+        nomi |= {x.arg for x in (a.vararg, a.kwarg) if x is not None}
+    da_visitare = list(ast.iter_child_nodes(funzione))
+    while da_visitare:
+        n = da_visitare.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            nomi.add(n.name)
+            da_visitare.extend(n.decorator_list)
+            continue
+        if isinstance(n, ast.Lambda):
+            continue
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            nomi.add(n.id)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            nomi |= {a.asname or a.name.split(".")[0] for a in n.names if a.name != "*"}
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            nomi.add(n.name)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            globali.update(n.names)
+        da_visitare.extend(ast.iter_child_nodes(n))
+    funzione._locali = nomi - globali
+    return funzione._locali
+
+
+def import_locali(funzione, nome):
+    """Gli import dentro la funzione che danno il nome `nome` (non quelli di funzioni annidate)."""
+    trovati, altri = [], False
+    da_visitare = list(ast.iter_child_nodes(funzione))
+    while da_visitare:
+        n = da_visitare.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(n, (ast.Import, ast.ImportFrom)) and any(
+                (a.asname or a.name.split(".")[0]) == nome for a in n.names):
+            trovati.append(n)
+        elif isinstance(n, ast.Name) and n.id == nome and isinstance(n.ctx, (ast.Store, ast.Del)):
+            altri = True
+        da_visitare.extend(ast.iter_child_nodes(n))
+    return trovati, altri
+
+
+def funzione_che_lega(nodo, nome):
+    """La funzione più interna in cui `nome` è locale nel punto di `nodo` (o None)."""
+    padre = getattr(nodo, "_padre", None)
+    while padre is not None:
+        if isinstance(padre, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) \
+                and nome in locali_di(padre):
+            return padre
+        padre = getattr(padre, "_padre", None)
+    return None
+
+
+def legato_localmente(nodo, nome):
+    """True se, nel punto di `nodo`, `nome` è una variabile locale di una funzione."""
+    padre = getattr(nodo, "_padre", None)
+    while padre is not None:
+        if isinstance(padre, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) \
+                and nome in locali_di(padre):
+            return True
+        if isinstance(padre, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            if any(isinstance(t, ast.Name) and t.id == nome
+                   for g in padre.generators for t in ast.walk(g.target)):
+                return True
+        padre = getattr(padre, "_padre", None)
+    return False
+
+
+def classe_che_contiene(nodo):
+    padre = getattr(nodo, "_padre", None)
+    while padre is not None:
+        if isinstance(padre, ast.ClassDef):
+            return padre
+        padre = getattr(padre, "_padre", None)
+    return None
+
+
+def nome_qualificato_classe(nodo_classe):
+    parti = [nodo_classe.name]
+    padre = getattr(nodo_classe, "_padre", None)
+    while padre is not None:
+        if isinstance(padre, ast.ClassDef):
+            parti.insert(0, padre.name)
+        padre = getattr(padre, "_padre", None)
+    return ".".join(parti)
+
+
+def collegamenti_modulo(mod, indice):
+    """Gli import di un file verso il progetto: (alias di moduli, nomi importati)."""
+    if hasattr(mod, "_collegamenti"):
+        return mod._collegamenti
+    alias, importati = {}, {}
+    for n in ast.walk(mod.albero):
+        if isinstance(n, ast.ImportFrom):
+            sorgente = risolvi_modulo(n.module or "", mod, indice, n.level)
+            if sorgente is None:
+                continue
+            for a in n.names:
+                if a.name == "*":
+                    continue
+                sub = sottomodulo(sorgente, a.name, indice) or (
+                    indice.get(a.name) if n.level and not n.module else None)
+                if sub is not None:
+                    alias[a.asname or a.name] = sub
+                else:
+                    importati[a.asname or a.name] = (sorgente, a.name, n, a)
+        elif isinstance(n, ast.Import):
+            for a in n.names:
+                m = risolvi_modulo(a.name, mod, indice)
+                if m is not None:
+                    chiave = a.asname or a.name.split(".")[0]
+                    alias[chiave] = m if (a.asname or "." not in a.name) else \
+                        risolvi_modulo(a.name.split(".")[0], mod, indice) or m
+    mod._collegamenti = (alias, importati)
+    return mod._collegamenti
+
+
+def modulo_dell_espressione(espr, alias, indice):
+    if isinstance(espr, ast.Name):
+        return alias.get(espr.id)
+    if isinstance(espr, ast.Attribute):
+        base = modulo_dell_espressione(espr.value, alias, indice)
+        return sottomodulo(base, espr.attr, indice) if base else None
+    return None
+
+
+def stesso_file(a, b):
+    return os.path.normcase(a.percorso) == os.path.normcase(b.percorso)
+
+
+def moduli_del_progetto(indice, *altri):
+    visti, elenco = set(), []
+    for m in list(indice.values()) + [m for m in altri if m is not None]:
+        chiave = os.path.normcase(m.percorso)
+        if chiave not in visti and m.albero is not None:
+            visti.add(chiave)
+            elenco.append(m)
+    return elenco
+
+
+def trova_riferimenti(indice, mod_def, f):
+    """Tutti i punti del progetto collegati a f: definizione, import, chiamate e usi.
+    Va bene anche per una voce rimossa (si cercano gli usi rimasti del suo nome)."""
+    nome = f.nome_breve
+    genitore = f.nome.rpartition(".")[0]
+    trovati, visti = [], set()
+
+    def aggiungi(mod, riga, colonna, tipo, certezza, nodo=None, nota="", lunghezza=None, alias=False):
+        chiave = (os.path.normcase(mod.percorso), riga, colonna)
+        if chiave not in visti:
+            visti.add(chiave)
+            trovati.append(Riferimento(mod, riga, colonna, lunghezza or len(nome), tipo, certezza,
+                                       nodo, nota, alias))
+
+    def importato_qui(mod, n, usato):
+        """True se `usato` è locale solo perché importato da mod_def dentro la funzione."""
+        funzione = funzione_che_lega(n, usato)
+        if funzione is None:
+            return False
+        imp, altri = import_locali(funzione, usato)
+        if altri or not imp:
+            return False
+        for i in imp:
+            if isinstance(i, ast.ImportFrom):
+                sorgente = risolvi_modulo(i.module or "", mod, indice, i.level)
+                if sorgente is not None and stesso_file(sorgente, mod_def) and any(
+                        a.name == nome and (a.asname or a.name) == usato for a in i.names):
+                    continue
+            return False
+        return True
+
+    def da_nodo(mod, n, tipo, certezza, nota="", alias=False):
+        if isinstance(n, ast.Name):
+            riga, col = n.lineno, n.col_offset
+        else:   # Attribute: il nome è in fondo
+            riga, col = n.end_lineno, n.end_col_offset - len(n.attr.encode("utf-8"))
+        padre = getattr(n, "_padre", None)
+        if tipo == "uso" and isinstance(padre, ast.Call) and padre.func is n:
+            tipo = "chiamata"
+        lunghezza = len(n.id if isinstance(n, ast.Name) else n.attr)
+        aggiungi(mod, riga, colonna_caratteri(mod.righe[riga - 1], col), tipo, certezza, n, nota,
+                 lunghezza, alias)
+
+    moduli = moduli_del_progetto(indice, mod_def)
+    mod_def = next((m for m in moduli if stesso_file(m, mod_def)), mod_def)
+    definita = mod_def.funzioni.get(f.nome)
+
+    # la definizione
+    if definita is not None and definita.inizio and definita.tipo != "modulo":
+        if definita.tipo == "costante":
+            posizione = cerca_parola(mod_def, definita.riga, definita.riga, nome)
+        else:
+            posizione = cerca_parola(mod_def, definita.riga, definita.riga, nome,
+                                     dopo=r"\b(def|class)\s+")
+        if posizione:
+            aggiungi(mod_def, *posizione, "definizione", CERTO)
+
+    if not genitore:   # funzione, classe o costante del modulo
+        for mod in moduli:
+            alias, importati = collegamenti_modulo(mod, indice)
+            altro_nome = None
+            if stesso_file(mod, mod_def):
+                locale = nome
+                certezza = CERTO
+            else:
+                locale, certezza = None, CERTO
+                for chiave, (sorgente, originale, imp, a) in importati.items():
+                    if originale == nome and stesso_file(sorgente, mod_def):
+                        if hasattr(a, "lineno"):
+                            posizione = (a.lineno, colonna_caratteri(mod.righe[a.lineno - 1],
+                                                                     a.col_offset))
+                        else:
+                            posizione = cerca_parola(mod, imp.lineno, imp.end_lineno, nome,
+                                                     dopo=r"\bimport\b")
+                        if posizione:
+                            aggiungi(mod, *posizione, "import", CERTO, imp)
+                        if a.asname is None:
+                            locale = nome
+                            if mod.legami_modulo.get(nome):
+                                certezza = INCERTO   # nel file c'è anche un'altra def con quel nome
+                        elif mod.legami.get(a.asname, 0) == 1:
+                            altro_nome = a.asname
+            for usato, come_alias in ((locale, False), (altro_nome, True)):
+                if not usato:
+                    continue
+                for n in ast.walk(mod.albero):
+                    if isinstance(n, ast.Name) and n.id == usato and isinstance(n.ctx, ast.Load) \
+                            and (not legato_localmente(n, usato) or importato_qui(mod, n, usato)):
+                        da_nodo(mod, n, "uso", certezza if not come_alias else CERTO,
+                                f"si chiama '{usato}' in questo file" if come_alias else "",
+                                alias=come_alias)
+            for n in ast.walk(mod.albero):
+                if isinstance(n, ast.Attribute) and n.attr == nome:
+                    m = modulo_dell_espressione(n.value, alias, indice)
+                    if m is not None and stesso_file(m, mod_def):
+                        da_nodo(mod, n, "uso", CERTO)
+                elif isinstance(n, ast.Call) and any(
+                        modulo_dell_espressione(a, alias, indice) is not None
+                        and stesso_file(modulo_dell_espressione(a, alias, indice), mod_def)
+                        for a in n.args):
+                    # getattr(modulo, "nome"), mock.patch.object(modulo, "nome"), ...
+                    for a in n.args:
+                        if isinstance(a, ast.Constant) and a.value == nome and a.lineno == a.end_lineno:
+                            testo_riga = mod.righe[a.lineno - 1]
+                            col = colonna_caratteri(testo_riga, a.col_offset)
+                            col += len(re.match(r"[rRbBuU]*['\"]*", testo_riga[col:]).group())
+                            aggiungi(mod, a.lineno, col, "testo", PROBABILE, a,
+                                     "il nome scritto in un testo (es. mock.patch.object)")
+                elif isinstance(n, ast.Constant) and isinstance(n.value, str) \
+                        and f"{mod_def.nome}.{nome}" in n.value:   # es. mock.patch("pkg.mod.nome")
+                    testo_riga = mod.righe[n.lineno - 1]
+                    trovato = testo_riga.find(f"{mod_def.nome}.{nome}")
+                    if trovato >= 0 and n.lineno == n.end_lineno:
+                        aggiungi(mod, n.lineno, trovato + len(mod_def.nome) + 1, "testo", PROBABILE,
+                                 n, "dentro un testo (es. mock.patch)")
+        return trovati
+
+    # metodo (o attributo di classe): self.nome nella classe, Classe.nome, e altri x.nome incerti
+    nome_classe = genitore.rsplit(".", 1)[-1]
+    altre_definizioni = sum(1 for m in moduli for g in m.funzioni.values()
+                            if g.nome_breve == nome and "." in g.nome
+                            and not (stesso_file(m, mod_def) and g.nome.rpartition(".")[0] == genitore))
+    for mod in moduli:
+        alias, importati = collegamenti_modulo(mod, indice)
+        classe_qui = stesso_file(mod, mod_def) or any(
+            originale == nome_classe and stesso_file(s, mod_def)
+            for s, originale, _, _ in importati.values())
+        for n in ast.walk(mod.albero):
+            if not (isinstance(n, ast.Attribute) and n.attr == nome):
+                continue
+            base = n.value
+            if isinstance(base, ast.Name) and base.id in ("self", "cls") and stesso_file(mod, mod_def):
+                contenitore = classe_che_contiene(n)
+                if contenitore is not None and nome_qualificato_classe(contenitore) == genitore:
+                    da_nodo(mod, n, "uso", CERTO)
+                    continue
+                if contenitore is not None and genitore in membri_basi(mod_def, contenitore):
+                    da_nodo(mod, n, "uso", CERTO, "in una sottoclasse")
+                    continue
+            if isinstance(base, ast.Name) and base.id == nome_classe and classe_qui:
+                da_nodo(mod, n, "uso", CERTO)
+                continue
+            if isinstance(base, ast.Attribute) and base.attr == nome_classe:
+                m = modulo_dell_espressione(base.value, alias, indice)
+                if m is not None and stesso_file(m, mod_def):
+                    da_nodo(mod, n, "uso", CERTO)
+                    continue
+            if altre_definizioni:
+                da_nodo(mod, n, "uso", INCERTO, "potrebbe essere un'altra classe con un metodo "
+                                                "con lo stesso nome")
+            else:
+                da_nodo(mod, n, "uso", PROBABILE, "nel progetto nessun'altra classe ha questo nome "
+                                                  "di metodo")
+    return trovati
+
+
+def membri_basi(mod, nodo_classe, visti=None):
+    """I nomi (qualificati) delle classi da cui eredita, se sono nello stesso file."""
+    visti = visti if visti is not None else set()
+    risultato = set()
+    for b in nodo_classe.bases:
+        nome = ast.unparse(b)
+        info = mod.classi.get(nome)
+        if info is None or nome in visti:
+            continue
+        visti.add(nome)
+        risultato.add(nome)
+        for n in ast.walk(mod.albero):
+            if isinstance(n, ast.ClassDef) and nome_qualificato_classe(n) == nome:
+                risultato |= membri_basi(mod, n, visti)
+    return risultato
+
+
+def anteprima_cambi(piano):
+    """Riempie prima/dopo di ogni cambio, con la riga com'era e come sarà."""
+    for c in piano.cambi:
+        mod = piano.moduli[c.percorso]
+        righe = mod.righe[c.riga - 1:c.riga_fine]
+        c.prima = " ⏎ ".join(r.strip() for r in righe)
+        nuove = righe_con_cambi(mod.righe, [c])[c.riga - 1:c.riga - 1 + len(
+            (mod.righe[c.riga - 1][:c.colonna] + c.testo).split("\n"))]
+        c.dopo = " ⏎ ".join(r.strip() for r in nuove)
+    return piano
+
+
+def righe_con_cambi(righe, cambi):
+    """Le righe con i cambi applicati (dal fondo, così le posizioni restano giuste)."""
+    righe = list(righe)
+    limite = None
+    for c in sorted(cambi, key=lambda c: (c.riga, c.colonna), reverse=True):
+        if limite is not None and (c.riga_fine, c.colonna_fine) > limite:
+            continue   # si sovrappone a un altro cambio: si tiene il primo
+        prima = righe[c.riga - 1][:c.colonna]
+        dopo = righe[c.riga_fine - 1][c.colonna_fine:]
+        righe[c.riga - 1:c.riga_fine] = (prima + c.testo + dopo).split("\n")
+        limite = (c.riga, c.colonna)
+    return righe
+
+
+def file_del_piano(piano, scelti=None):
+    """percorso -> righe nuove, applicando solo i cambi scelti (default: certi e probabili)."""
+    if scelti is None:
+        scelti = [c for c in piano.cambi if c.certezza != INCERTO]
+    risultato = {p: list(r) for p, r in piano.righe_intere.items()}
+    per_file = {}
+    for c in scelti:
+        per_file.setdefault(c.percorso, []).append(c)
+    for percorso, cambi in per_file.items():
+        base = risultato.get(percorso, piano.moduli[percorso].righe)
+        risultato[percorso] = righe_con_cambi(base, cambi)
+    return risultato
+
+
+def applica_piano(piano, scelti=None):
+    """Scrive i file del piano (con copia di sicurezza). Restituisce [(percorso, dati di prima)]
+    per poter annullare tutto insieme."""
+    nuovi = file_del_piano(piano, scelti)
+    for percorso in nuovi:
+        controlla_aggiornato(piano.moduli[percorso])
+    for percorso, righe in nuovi.items():
+        errore = errore_sintassi(righe, percorso)
+        if errore:
+            raise ErroreModifica(f"{os.path.relpath(percorso)} avrebbe un errore di sintassi "
+                                 f"({errore}): niente è stato cambiato")
+    prima = []
+    for percorso, righe in nuovi.items():
+        with open(percorso, "rb") as f:
+            prima.append((percorso, f.read()))
+        scrivi_modulo(piano.moduli[percorso], righe)
+    return prima
+
+
+IDENTIFICATORE = re.compile(r"^[^\W\d]\w*$")
+
+
+def piano_rinomina(indice, mod_def, f, nuovo_nome):
+    """Rinomina f ovunque: definizione, import, chiamate, usi in tutti i file del progetto."""
+    import keyword
+    if not IDENTIFICATORE.match(nuovo_nome) or keyword.iskeyword(nuovo_nome):
+        raise ErroreModifica(f"'{nuovo_nome}' non è un nome valido in Python")
+    if nuovo_nome == f.nome_breve:
+        raise ErroreModifica("il nome è lo stesso")
+    prefisso = f.nome.rpartition(".")[0]
+    completo = f"{prefisso}.{nuovo_nome}" if prefisso else nuovo_nome
+    if completo in mod_def.funzioni or (not prefisso and nuovo_nome in mod_def.nomi_globali):
+        raise ErroreModifica(f"in {os.path.basename(mod_def.percorso)} esiste già '{nuovo_nome}'")
+    piano = Piano(f"Rinomina '{f.nome}' in '{nuovo_nome}'")
+    for r in trova_riferimenti(indice, mod_def, f):
+        if r.alias:
+            continue
+        piano.moduli[r.mod.percorso] = r.mod
+        descrizione = {"definizione": "definizione", "import": "import", "chiamata": "chiamata",
+                       "uso": "uso", "testo": "testo"}[r.tipo] + (f" ({r.nota})" if r.nota else "")
+        piano.cambi.append(Cambio(r.mod.percorso, r.riga, r.colonna, r.riga, r.colonna + r.lunghezza,
+                                  nuovo_nome, descrizione, r.certezza))
+    if not piano.cambi:
+        raise ErroreModifica(f"non trovo '{f.nome}' nel progetto")
+    return anteprima_cambi(piano)
+
+
+def chiamate_di(indice, mod_def, f):
+    """Le chiamate a f nel progetto: (Riferimento, nodo Call). Per __init__, le chiamate alla classe."""
+    if f.nome_breve == "__init__" and "." in f.nome:
+        classe = mod_def.funzioni.get(f.nome.rpartition(".")[0])
+        if classe is None:
+            return []
+        riferimenti = trova_riferimenti(indice, mod_def, classe)
+    else:
+        riferimenti = trova_riferimenti(indice, mod_def, f)
+    risultato = []
+    for r in riferimenti:
+        padre = getattr(r.nodo, "_padre", None)
+        if isinstance(padre, ast.Call) and padre.func is r.nodo:
+            risultato.append((r, padre))
+    return risultato
+
+
+def rinomine_parametri(vecchi, nuovi):
+    """Parametri rinominati: stesso posto, nome diverso, e il vecchio nome non c'è più."""
+    tutti_v = set(vecchi.posizionali + vecchi.solo_nome)
+    tutti_n = set(nuovi.posizionali + nuovi.solo_nome)
+    return {a: b for a, b in zip(vecchi.posizionali, nuovi.posizionali)
+            if a != b and a not in tutti_n and b not in tutti_v}
+
+
+def riscrivi_argomenti(mod, call, vecchi, nuovi, valori):
+    """Gli argomenti della chiamata adattati alla firma nuova: (lista di testi, None)
+    oppure (None, motivo) se non si può fare da soli."""
+    sorgente = "\n".join(mod.righe)
+    if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+        return None, "usa *argomenti o **argomenti: va controllata a mano"
+    if any(isinstance(a, ast.GeneratorExp) for a in call.args):
+        return None, "ha un generatore come argomento: va controllata a mano"
+    rinomine = rinomine_parametri(vecchi, nuovi)
+    nuovi_nomi = set(nuovi.posizionali + nuovi.solo_nome)
+    valori_passati, ordine, extra = {}, [], []
+    for i, a in enumerate(call.args):
+        testo_a = ast.get_source_segment(sorgente, a)
+        if i < len(vecchi.posizionali):
+            nome = rinomine.get(vecchi.posizionali[i], vecchi.posizionali[i])
+            if nome in nuovi_nomi:
+                valori_passati[nome] = (testo_a, True)
+                ordine.append(nome)
+        else:
+            extra.append(testo_a)
+    for k in call.keywords:
+        nome = rinomine.get(k.arg, k.arg)
+        if nome in nuovi_nomi or nuovi.var_nome:
+            valori_passati[nome] = (ast.get_source_segment(sorgente, k.value), False)
+            ordine.append(nome)
+    for nome in nuovi.richiesti + nuovi.richiesti_nome:
+        if nome not in valori_passati:
+            if nome not in valori:
+                return None, f"manca il valore per il parametro nuovo '{nome}'"
+            valori_passati[nome] = (valori[nome], False)
+            ordine.append(nome)
+    if extra and not nuovi.var_pos:
+        return None, "ha più argomenti di quanti la firma nuova ne accetti: va controllata a mano"
+    argomenti, usati = [], set()
+    for nome in nuovi.posizionali:   # prima quelli senza nome, finché si può
+        if nome in valori_passati and (valori_passati[nome][1] or nome in nuovi.solo_posizionali):
+            argomenti.append(valori_passati[nome][0])
+            usati.add(nome)
+        else:
+            break
+    if extra and len(usati) == len(nuovi.posizionali):
+        argomenti += extra
+    for nome in ordine:
+        if nome in usati:
+            continue
+        if nome in nuovi.solo_posizionali:
+            return None, f"'{nome}' va passato senza nome ma non si può: va controllata a mano"
+        argomenti.append(f"{nome}={valori_passati[nome][0]}")
+        usati.add(nome)
+    return argomenti, None
+
+
+def piano_adatta_chiamate(indice, mod_def, f_nuova, vecchi, valori=None):
+    """Adatta tutte le chiamate a f_nuova scritte per la firma vecchia (parametri `vecchi`).
+    valori: testo da passare per i parametri nuovi obbligatori, es. {"velocita": "9600"}."""
+    nuovi = f_nuova.parametri
+    if vecchi is None or nuovi is None:
+        raise ErroreModifica("questa funzione ha decoratori che possono cambiare gli argomenti: "
+                             "le chiamate vanno adattate a mano")
+    valori = valori or {}
+    piano = Piano(f"Adatta le chiamate a '{f_nuova.nome}' alla firma nuova")
+    for r, call in chiamate_di(indice, mod_def, f_nuova):
+        mod = r.mod
+        argomenti, motivo = riscrivi_argomenti(mod, call, vecchi, nuovi, valori)
+        dove = f"{os.path.relpath(mod.percorso)}:{call.lineno}"
+        if argomenti is None:
+            piano.saltati.append((dove, motivo))
+            continue
+        # da "(" fino alla ")" finale
+        func = call.func
+        riga_p = func.end_lineno
+        col_p = colonna_caratteri(mod.righe[riga_p - 1], func.end_col_offset)
+        while mod.righe[riga_p - 1].find("(", col_p) < 0:
+            riga_p, col_p = riga_p + 1, 0
+        col_p = mod.righe[riga_p - 1].find("(", col_p)
+        riga_f = call.end_lineno
+        col_f = colonna_caratteri(mod.righe[riga_f - 1], call.end_col_offset)
+        vecchio_testo = "\n".join(mod.righe[riga_p - 1:riga_f])
+        vecchio_testo = vecchio_testo[col_p:len(vecchio_testo) - (len(mod.righe[riga_f - 1]) - col_f)]
+        testo = "(" + ", ".join(argomenti) + ")"
+        if len(mod.righe[riga_p - 1][:col_p] + testo) > 100 or "\n" in "".join(argomenti):
+            rientro = re.match(r"\s*", mod.righe[call.lineno - 1]).group()
+            testo = "(\n" + "".join(f"{rientro}    {a},\n" for a in argomenti) + f"{rientro})"
+        if re.sub(r"\s+", "", vecchio_testo) == re.sub(r"\s+", "", testo).replace(",)", ")"):
+            continue   # già giusta
+        piano.moduli[mod.percorso] = mod
+        piano.cambi.append(Cambio(mod.percorso, riga_p, col_p, riga_f, col_f, testo,
+                                  f"chiamata a {ast.unparse(call.func)}", r.certezza))
+    return anteprima_cambi(piano)
+
+
+def nodo_di(mod, f):
+    """Il nodo ast di una voce (def, class o assegnazione)."""
+    for n in ast.walk(mod.albero):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
+                and n.lineno == f.riga and n.name == f.nome_breve:
+            return n
+        if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.lineno == f.riga and f.tipo == "costante":
+            return n
+    return None
+
+
+def nomi_usati(mod, f):
+    """I nomi esterni che il codice di f usa, e i self.metodo() che chiama."""
+    nodo = nodo_di(mod, f)
+    if nodo is None:
+        return set(), set()
+    nomi, metodi = set(), set()
+    for n in ast.walk(nodo):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in NOMI_PREDEFINITI \
+                and not legato_localmente(n, n.id):
+            nomi.add(n.id)
+        elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) \
+                and n.value.id in ("self", "cls"):
+            metodi.add(n.attr)
+    if f.tipo in ("funzione", "metodo"):   # i decoratori e i default sono valutati fuori
+        nomi.discard(f.nome_breve)
+    return nomi, metodi
+
+
+def testo_import(mod, nome):
+    """L'istruzione import che nel file definisce `nome` (solo quel nome), o None."""
+    for stmt in ast.walk(mod.albero):
+        if isinstance(stmt, ast.Import):
+            for a in stmt.names:
+                if (a.asname or a.name.split(".")[0]) == nome:
+                    return f"import {a.name}" + (f" as {a.asname}" if a.asname else "")
+        elif isinstance(stmt, ast.ImportFrom):
+            for a in stmt.names:
+                if (a.asname or a.name) == nome:
+                    return (f"from {'.' * stmt.level}{stmt.module or ''} import {a.name}"
+                            + (f" as {a.asname}" if a.asname else ""))
+    return None
+
+
+def dipendenze_mancanti(da_mod, f, a_mod):
+    """Cosa usa f nel file di partenza e manca nel file di arrivo: altre funzioni, classi,
+    costanti e metodi della stessa classe (anche a catena), e gli import."""
+    voci, importi, visti = [], [], {f.nome}
+    coda = [f]
+    while coda:
+        g = coda.pop(0)
+        nomi, metodi = nomi_usati(da_mod, g)
+        for nome in sorted(nomi):
+            if nome in visti or nome in a_mod.nomi_globali:
+                continue
+            visti.add(nome)
+            dep = da_mod.funzioni.get(nome)
+            if dep is not None and dep.inizio and dep.tipo != "modulo":
+                voci.append(dep)
+                coda.append(dep)
+            else:
+                imp = testo_import(da_mod, nome)
+                if imp and imp not in importi:
+                    importi.append(imp)
+        classe = g.nome.rpartition(".")[0] if g.tipo == "metodo" else (
+            g.nome if g.tipo == "classe" else "")
+        if classe and g.tipo == "metodo":
+            for m in sorted(metodi):
+                completo = f"{classe}.{m}"
+                dep = da_mod.funzioni.get(completo)
+                if completo in visti or dep is None or completo in a_mod.funzioni:
+                    continue
+                visti.add(completo)
+                voci.append(dep)
+                coda.append(dep)
+    return voci, importi
+
+
+def rianalizza(mod, righe):
+    nuovo = analizza(mod.percorso, mod.nome, "\n".join(righe))
+    if nuovo.errore:
+        raise ErroreModifica(f"{os.path.basename(mod.percorso)}: {nuovo.errore} "
+                             f"(riga {nuovo.riga_errore})")
+    nuovo.codifica, nuovo.a_capo, nuovo.finale_a_capo = mod.codifica, mod.a_capo, mod.finale_a_capo
+    return nuovo
+
+
+def aggiungi_import(mod, testi):
+    """Righe del file con gli import aggiunti dopo l'ultimo import in cima al file."""
+    righe = list(mod.righe)
+    if not testi:
+        return righe
+    dopo = 0
+    corpo = mod.albero.body
+    if corpo and isinstance(corpo[0], ast.Expr) and isinstance(corpo[0].value, ast.Constant) \
+            and isinstance(corpo[0].value.value, str):
+        dopo = corpo[0].end_lineno
+    for stmt in corpo:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            dopo = stmt.end_lineno
+        elif not (isinstance(stmt, ast.Expr) and stmt is corpo[0]):
+            break
+    if dopo == 0:
+        while dopo < len(righe) and righe[dopo].startswith("#"):
+            dopo += 1   # #!/usr/bin/env python e # -*- coding
+    aggiunte = list(testi)
+    if dopo and not any(isinstance(s, (ast.Import, ast.ImportFrom)) for s in corpo):
+        aggiunte = [""] + aggiunte
+    return righe[:dopo] + aggiunte + righe[dopo:]
+
+
+def piano_copia(da_mod, da_f, a_mod, a_f=None, con_dipendenze=True):
+    """Copia da_f nell'altro file (al posto di a_f o al suo posto), insieme a quello che usa
+    e lì manca. Restituisce (Piano, elenco di cosa viene copiato)."""
+    controlla_aggiornato(a_mod)
+    if a_f is not None:
+        righe = sostituisci_entita(da_mod, da_f, a_mod, a_f, verifica=False)
+    else:
+        righe = inserisci_entita(da_mod, da_f, a_mod, verifica=False)
+    copiati = [da_f.nome]
+    if con_dipendenze:
+        attuale = rianalizza(a_mod, righe)
+        voci, importi = dipendenze_mancanti(da_mod, da_f, attuale)
+        for v in voci:
+            if v.nome in attuale.funzioni:
+                continue
+            righe = inserisci_entita(da_mod, v, attuale, verifica=False)
+            attuale = rianalizza(a_mod, righe)
+            copiati.append(v.nome)
+        if importi:
+            righe = aggiungi_import(attuale, importi)
+            copiati += importi
+    piano = Piano(f"Copia '{da_f.nome}'", moduli={a_mod.percorso: a_mod},
+                  righe_intere={a_mod.percorso: righe})
+    return piano, copiati
+
+
+def usati_da(indice, mod, f):
+    """Le funzioni, classi e costanti del progetto che f usa: [(nome, Modulo, Funzione)]."""
+    nomi, metodi = nomi_usati(mod, f)
+    alias, importati = collegamenti_modulo(mod, indice)
+    risultato = []
+    for nome in sorted(nomi):
+        g = mod.funzioni.get(nome)
+        if g is not None and g.inizio and g is not f:
+            risultato.append((nome, mod, g))
+        elif nome in importati:
+            sorgente, originale, _, _ = importati[nome]
+            g = sorgente.funzioni.get(originale)
+            if g is not None:
+                risultato.append((nome, sorgente, g))
+    nodo = nodo_di(mod, f)
+    if nodo is not None:
+        for n in ast.walk(nodo):
+            if isinstance(n, ast.Attribute):
+                m = modulo_dell_espressione(n.value, alias, indice)
+                if m is not None and n.attr in m.funzioni:
+                    risultato.append((ast.unparse(n), m, m.funzioni[n.attr]))
+    classe = f.nome.rpartition(".")[0]
+    if classe:
+        for nome in sorted(metodi):
+            g = mod.funzioni.get(f"{classe}.{nome}")
+            if g is not None and g is not f:
+                risultato.append((f"self.{nome}", mod, g))
+    visti, unici = set(), []
+    for r in risultato:
+        if (r[2].nome, r[1].percorso) not in visti:
+            visti.add((r[2].nome, r[1].percorso))
+            unici.append(r)
+    return unici
 
 
 # ---------------------------------------------------------------- esecuzione del programma

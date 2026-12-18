@@ -377,5 +377,208 @@ class ModificheTest(unittest.TestCase):
             confronta_py.inserisci_entita(v, v.funzioni["converti"], n)
 
 
+PROGETTO = {
+    "app/__init__.py": "",
+    "app/servizi/__init__.py": "",
+    "app/ui/__init__.py": "",
+    "app/servizi/calcoli.py": """
+        \"\"\"Calcoli.\"\"\"
+
+
+        def converti(valore):
+            return valore / 18.0
+
+
+        def riassunto(valori):
+            return f"ultimo: {converti(valori[-1])}"
+
+
+        class Lettore:
+            def leggi(self):
+                return self._grezzo() * 1
+
+            def _grezzo(self):
+                return 100
+        """,
+    "app/ui/finestra.py": """
+        from ..servizi.calcoli import converti as conv, Lettore
+        from app.servizi import calcoli
+        import app.servizi.calcoli as calc
+
+
+        def mostra(valore):
+            print("è pronto", conv(valore), calcoli.converti(valore), calc.converti(3))
+            return Lettore()._grezzo()
+
+
+        def con_parametro(converti):
+            return converti(1)
+
+
+        def pigra(v):
+            from app.servizi.calcoli import converti
+            return converti(v)
+        """,
+    "main.py": """
+        from app.servizi.calcoli import converti, riassunto
+
+
+        def avvio():
+            lista = [converti(v) for v in (90, 180)]
+            return riassunto(lista), converti(
+                250,
+            )
+        """,
+    "tests/test_calcoli.py": """
+        from unittest import mock
+
+        from app.servizi import calcoli
+        from app.servizi.calcoli import converti
+
+
+        @mock.patch("app.servizi.calcoli.converti", return_value=0)
+        def prova(finto):
+            with mock.patch.object(calcoli, "converti"):
+                return converti(18, )
+        """,
+}
+
+
+class ModificheNelProgettoTest(unittest.TestCase):
+    def setUp(self):
+        self.cartella = tempfile.TemporaryDirectory()
+        self.dir = self.cartella.name
+        for nome, testo in PROGETTO.items():
+            percorso = os.path.join(self.dir, nome)
+            os.makedirs(os.path.dirname(percorso), exist_ok=True)
+            with open(percorso, "w", encoding="utf-8") as f:
+                f.write(textwrap.dedent(testo).lstrip("\n"))
+
+    def tearDown(self):
+        self.cartella.cleanup()
+
+    def leggi(self, nome):
+        with open(os.path.join(self.dir, nome), encoding="utf-8") as f:
+            return f.read()
+
+    def indice(self):
+        return confronta_py.indicizza_cartella(self.dir)
+
+    def errori(self):
+        indice = self.indice()
+        return [p.messaggio for m in indice.values() for p in confronta_py.controlla_modulo(m, indice)
+                if p.gravita == confronta_py.ERRORE]
+
+    def test_rinomina_ovunque(self):
+        indice = self.indice()
+        calcoli = indice["app.servizi.calcoli"]
+        piano = confronta_py.piano_rinomina(indice, calcoli, calcoli.funzioni["converti"], "in_mmol")
+        self.assertEqual(len(piano.cambi), 14)
+        self.assertEqual(len({c.percorso for c in piano.cambi}), 4)
+        prima = confronta_py.applica_piano(piano)
+        self.assertEqual(len(prima), 4)
+        finestra = self.leggi("app/ui/finestra.py")
+        self.assertIn("from ..servizi.calcoli import in_mmol as conv, Lettore", finestra)
+        self.assertIn('print("è pronto", conv(valore), calcoli.in_mmol(valore), calc.in_mmol(3))',
+                      finestra)
+        self.assertIn("def con_parametro(converti):\n    return converti(1)", finestra)  # parametro
+        self.assertIn("    from app.servizi.calcoli import in_mmol\n    return in_mmol(v)", finestra)
+        test = self.leggi("tests/test_calcoli.py")
+        self.assertIn('@mock.patch("app.servizi.calcoli.in_mmol", return_value=0)', test)
+        self.assertIn('mock.patch.object(calcoli, "in_mmol")', test)
+        self.assertNotIn("converti", self.leggi("main.py"))
+        self.assertEqual(self.errori(), [])
+
+    def test_rinomina_un_metodo(self):
+        indice = self.indice()
+        calcoli = indice["app.servizi.calcoli"]
+        piano = confronta_py.piano_rinomina(indice, calcoli, calcoli.funzioni["Lettore._grezzo"], "_raw")
+        certezze = sorted((os.path.basename(c.percorso), c.certezza) for c in piano.cambi)
+        self.assertEqual(certezze, [("calcoli.py", "certo"), ("calcoli.py", "certo"),
+                                    ("finestra.py", "probabile")])
+
+    def test_nomi_non_validi_o_gia_usati(self):
+        indice = self.indice()
+        calcoli = indice["app.servizi.calcoli"]
+        for nome in ("class", "1abc", "riassunto", "Lettore"):
+            with self.assertRaises(confronta_py.ErroreModifica):
+                confronta_py.piano_rinomina(indice, calcoli, calcoli.funzioni["converti"], nome)
+
+    def test_adatta_le_chiamate(self):
+        calcoli_py = os.path.join(self.dir, "app/servizi/calcoli.py")
+        vecchi = self.indice()["app.servizi.calcoli"].funzioni["converti"].parametri
+        testo = self.leggi("app/servizi/calcoli.py").replace("def converti(valore):",
+                                                             "def converti(mgdl, decimali):")
+        with open(calcoli_py, "w", encoding="utf-8") as f:
+            f.write(testo.replace("return valore / 18.0", "return round(mgdl / 18.0, decimali)"))
+        self.assertEqual(len(self.errori()), 7)
+        indice = self.indice()
+        calcoli = indice["app.servizi.calcoli"]
+        piano = confronta_py.piano_adatta_chiamate(indice, calcoli, calcoli.funzioni["converti"],
+                                                   vecchi, {"decimali": "1"})
+        self.assertEqual(piano.saltati, [])
+        confronta_py.applica_piano(piano)
+        self.assertEqual(self.errori(), [])
+        self.assertIn("return riassunto(lista), converti(250, decimali=1)", self.leggi("main.py"))
+        self.assertIn("conv(valore, decimali=1), calcoli.converti(valore, decimali=1), "
+                      "calc.converti(3, decimali=1)", self.leggi("app/ui/finestra.py"))
+        self.assertIn("return converti(18, decimali=1)", self.leggi("tests/test_calcoli.py"))
+        self.assertIn("return converti(1)", self.leggi("app/ui/finestra.py"))   # il parametro
+        self.assertIn("return converti(v, decimali=1)", self.leggi("app/ui/finestra.py"))  # import nella funzione
+
+    def test_parametro_rinominato(self):
+        vecchi = confronta_py.Parametri(["valore", "decimali"], [], ["valore"], [], [], False, False)
+        nuovi = confronta_py.Parametri(["mgdl", "decimali"], [], ["mgdl"], [], [], False, False)
+        import ast
+        sorgente = "converti(valore=5, decimali=2)\n"
+        mod = confronta_py.analizza("x.py", "x", sorgente)
+        call = mod.albero.body[0].value
+        argomenti, motivo = confronta_py.riscrivi_argomenti(mod, call, vecchi, nuovi, {})
+        self.assertEqual((argomenti, motivo), (["mgdl=5", "decimali=2"], None))
+        call = ast.parse("converti(5, 2, 3)").body[0].value
+        argomenti, motivo = confronta_py.riscrivi_argomenti(mod, call, vecchi, nuovi, {})
+        self.assertIsNone(argomenti)
+
+    def test_copia_con_le_dipendenze(self):
+        vecchio = os.path.join(self.dir, "vecchio.py")
+        nuovo = os.path.join(self.dir, "nuovo.py")
+        with open(vecchio, "w", encoding="utf-8") as f:
+            f.write(textwrap.dedent("""\
+                import math
+
+                LIMITE = 5
+
+
+                def soglia(valori):
+                    return max(LIMITE, sum(valori) / 20)
+
+
+                def tendenza(a, b, valori):
+                    return "=" if math.fabs(b - a) < soglia(valori) else "su"
+                """))
+        with open(nuovo, "w", encoding="utf-8") as f:
+            f.write('"""Nuovo."""\nimport os\n\n\ndef altro():\n    return os.sep\n')
+        v, n = confronta_py.analizza(vecchio, "v"), confronta_py.analizza(nuovo, "n")
+        voci, importi = confronta_py.dipendenze_mancanti(v, v.funzioni["tendenza"], n)
+        self.assertEqual([x.nome for x in voci], ["soglia", "LIMITE"])
+        self.assertEqual(importi, ["import math"])
+        piano, copiati = confronta_py.piano_copia(v, v.funzioni["tendenza"], n)
+        self.assertEqual(copiati, ["tendenza", "soglia", "LIMITE", "import math"])
+        confronta_py.applica_piano(piano)
+        spazio = {}
+        exec(compile(self.leggi("nuovo.py"), nuovo, "exec"), spazio)
+        self.assertEqual(spazio["tendenza"](100, 101, [100]), "=")
+
+    def test_piano_con_errore_di_sintassi_non_salva_niente(self):
+        indice = self.indice()
+        calcoli = indice["app.servizi.calcoli"]
+        piano = confronta_py.piano_rinomina(indice, calcoli, calcoli.funzioni["converti"], "nuovo")
+        piano.cambi[0].testo = "nuovo("   # rotto apposta
+        prima = self.leggi("main.py")
+        with self.assertRaises(confronta_py.ErroreModifica):
+            confronta_py.applica_piano(piano)
+        self.assertEqual(self.leggi("main.py"), prima)
+
+
 if __name__ == "__main__":
     unittest.main()

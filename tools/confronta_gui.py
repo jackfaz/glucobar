@@ -31,8 +31,11 @@ COLORI_GRAVITA = {cp.ERRORE: "#b42318", cp.ATTENZIONE: "#8a6100", cp.VERIFICARE:
 IMPOSTAZIONI = os.path.join(os.path.expanduser("~"), ".confronta_py.json")
 GUIDA = """Come si usa
 
-1. Scegli la versione VECCHIA (quella che funzionava) e la NUOVA: due file .py oppure due
-   cartelle intere, con le sottocartelle. Poi premi "Confronta" (F5).
+1. Scegli la versione VECCHIA (quella che funzionava) e la NUOVA. Va bene qualsiasi
+   combinazione: due file, due cartelle, oppure alcuni file vecchi sparsi (anche con nomi
+   come calcoli_vecchio.py o "calcoli - Copia.py") e la cartella attuale del progetto:
+   ogni file vecchio viene abbinato al suo file nuovo, e puoi cambiare l'abbinamento.
+   Poi premi "Confronta" (F5).
 
 2. A sinistra, nella scheda "Funzioni", trovi tutte le funzioni, le classi, i metodi e le
    costanti (NOMI_IN_MAIUSCOLO) con la loro descrizione e cosa è cambiato.
@@ -74,6 +77,11 @@ class Finestra:
         self.coda = queue.Queue()
         self.uscita = ""
         self.cartella_esecuzione = ""
+        self.mappa_esecuzione = {}   # file della copia temporanea del vecchio -> Modulo
+        self.copia_temporanea = None
+        self.abbinamenti = {}        # file vecchio -> file nuovo scelto a mano (o None)
+        self.conf_scelto = None
+        self.modo_insieme = False
         salvate = self._leggi_impostazioni() if not (vecchio and nuovo) else {}
         self.var_vecchio = tk.StringVar(value=vecchio or salvate.get("vecchio", ""))
         self.var_nuovo = tk.StringVar(value=nuovo or salvate.get("nuovo", ""))
@@ -108,8 +116,12 @@ class Finestra:
         ttk.Entry(alto, textvariable=self.var_progetto).grid(row=2, column=1, sticky="ew", pady=2)
         ttk.Button(alto, text="Cartella…",
                    command=lambda: self._scegli(self.var_progetto, True)).grid(row=2, column=3, padx=2)
-        ttk.Label(alto, foreground="#777", text="con due file: la cartella in cui cercare chi li usa, "
-                  "sottocartelle comprese").grid(row=2, column=2, sticky="w")
+        ttk.Label(alto, foreground="#777", wraplength=900, justify="left",
+                  text="Vecchio: una cartella, oppure uno o più file .py anche sparsi (con nomi come "
+                       "calcoli_vecchio.py, \"calcoli - Copia.py\", calcoli.py.bak): ognuno viene "
+                       "abbinato al file nuovo giusto. Nuovo: la cartella del progetto (o dei file). "
+                       "Progetto: serve solo se il nuovo sono file singoli, per cercare anche nelle "
+                       "sottocartelle.").grid(row=3, column=0, columnspan=4, sticky="w")
         ttk.Button(alto, text="Confronta (F5)", style="Grande.TButton",
                    command=self.confronta).grid(row=0, column=4, rowspan=3, padx=(10, 4), sticky="ns")
         ttk.Checkbutton(alto, text="solo le differenze", variable=self.var_solo,
@@ -122,8 +134,13 @@ class Finestra:
         verticale.add(orizzontale, weight=4)
 
         # sinistra: funzioni e problemi
-        self.schede = ttk.Notebook(orizzontale)
-        orizzontale.add(self.schede, weight=2)
+        sinistra = ttk.Frame(orizzontale)
+        orizzontale.add(sinistra, weight=2)
+        self.schede = ttk.Notebook(sinistra)
+        self.schede.pack(fill="both", expand=True)
+        self.b_abbina = ttk.Button(sinistra, text="Cambia abbinamento del file scelto…",
+                                   command=self._cambia_abbinamento, state="disabled")
+        self.b_abbina.pack(anchor="w", pady=(4, 0))
         self.albero = self._albero(self.schede, ("stato", "righe", "descrizione"),
                                    (("#0", "Nome", 260), ("stato", "Stato", 150),
                                     ("righe", "Righe", 70), ("descrizione", "Descrizione", 260)))
@@ -320,49 +337,59 @@ class Finestra:
 
     def _scegli(self, var, cartella):
         if cartella:
-            scelta = filedialog.askdirectory(title="Scegli la cartella", initialdir=var.get() or None)
+            scelta = filedialog.askdirectory(title="Scegli la cartella")
+        elif var is self.var_progetto:
+            scelta = filedialog.askopenfilename(title="Scegli il file")
         else:
-            scelta = filedialog.askopenfilename(title="Scegli il file",
-                                                filetypes=[("Python", "*.py"), ("Tutti", "*.*")])
+            scelte = filedialog.askopenfilenames(
+                title="Scegli uno o più file (Ctrl o Maiusc per sceglierne più di uno)",
+                filetypes=[("Python e copie", "*.py *.pyw *.bak *.old *.orig *.txt"),
+                           ("Tutti", "*.*")])
+            scelta = " | ".join(scelte) if scelte else ""
         if scelta:
             var.set(scelta)
+
+    @staticmethod
+    def _percorsi(var):
+        return [p.strip() for p in var.get().split(" | ") if p.strip()]
 
     # ------------------------------------------------------------ confronto
 
     def confronta(self, mantieni=False, poi=None):
-        vecchio, nuovo = self.var_vecchio.get().strip(), self.var_nuovo.get().strip()
-        if not vecchio or not nuovo:
+        vecchi, nuovi = self._percorsi(self.var_vecchio), self._percorsi(self.var_nuovo)
+        if not vecchi or not nuovi:
             messagebox.showinfo("Confronta", "Scegli prima il vecchio e il nuovo.")
             return
-        for p in (vecchio, nuovo):
+        for p in vecchi + nuovi:
             if not os.path.exists(p):
                 messagebox.showerror("Confronta", f"Non trovo:\n{p}")
                 return
-        if os.path.isdir(vecchio) != os.path.isdir(nuovo):
-            messagebox.showerror("Confronta", "Servono due file oppure due cartelle.")
-            return
+        nuovo = nuovi[0]
         prima = None
         if mantieni and self.attuale:
             conf, voce = self.attuale
             prima = (conf.nome, (voce.nuova or voce.vecchia).nome, self.blocco)
         self.var_stato.set("Confronto in corso…")
         self.r.update_idletasks()
+        progetto = self.var_progetto.get().strip() or None
+        if progetto and not os.path.isdir(progetto):
+            messagebox.showerror("Confronta", f"La cartella del progetto non esiste:\n{progetto}")
+            return
         try:
-            if os.path.isdir(nuovo):
-                self.rapporto = cp.confronta_cartelle(vecchio, nuovo)
+            self.modo_insieme = not (len(vecchi) == len(nuovi) == 1 and os.path.isfile(vecchi[0])
+                                     and os.path.isfile(nuovo))
+            if self.modo_insieme:
+                self.rapporto = cp.confronta_insieme(vecchi, nuovi, progetto, self.abbinamenti)
             else:
-                progetto = self.var_progetto.get().strip() or None
-                if progetto and not os.path.isdir(progetto):
-                    messagebox.showerror("Confronta", f"La cartella del progetto non esiste:\n{progetto}")
-                    return
-                self.rapporto = cp.confronta_file(vecchio, nuovo, progetto)
+                self.rapporto = cp.confronta_file(vecchi[0], nuovo, progetto)
         except Exception as e:   # un file illeggibile non deve chiudere la finestra
             messagebox.showerror("Confronta", f"Il confronto non è riuscito:\n{e}")
             return
         if not self.var_comando.get().strip():
-            if os.path.isdir(nuovo):
+            radice = self.rapporto.radice_nuova or (nuovo if os.path.isdir(nuovo) else "")
+            if radice:
                 principale = next((n for n in ("main.py", "app.py", "__main__.py")
-                                   if os.path.exists(os.path.join(nuovo, n))), "main.py")
+                                   if os.path.exists(os.path.join(radice, n))), "main.py")
                 self.var_comando.set(f"python {principale}")
             else:
                 self.var_comando.set("python {file}")
@@ -393,11 +420,13 @@ class Finestra:
             if conf.vecchio is None:
                 stato_file = "file nuovo"
             elif conf.nuovo is None:
-                stato_file = "file rimosso"
+                stato_file = "senza abbinamento" if self.rapporto.vecchi_sparsi else "file rimosso"
             else:
                 n = sum(1 for v in conf.voci if v.stato != "uguale")
                 stato_file = f"{n} cambiate" if n else "uguale"
             errore = next((m.errore for m in (conf.nuovo, conf.vecchio) if m and m.errore), "")
+            if not errore and conf.abbinamento and conf.abbinamento != "stesso percorso":
+                errore = f"abbinamento: {conf.abbinamento}"
             radice = self.albero.insert("", "end", iid=f"f{ci}", text=conf.nome, open=True,
                                         values=(stato_file, "", errore), tags=("file",))
             con_modifiche = {(v.nuova or v.vecchia).nome.rpartition(".")[0]
@@ -446,10 +475,57 @@ class Finestra:
 
     def _scelta_voce(self, _evento=None):
         scelta = self.albero.selection()
+        self.conf_scelto = None
         if scelta and scelta[0] in self.voci:
             conf, v = self.voci[scelta[0]]
+            self.conf_scelto = conf
             if self.attuale != (conf, v):
                 self._mostra(conf, v)
+        elif scelta and scelta[0].startswith("f"):
+            self.conf_scelto = self.rapporto.confronti[int(scelta[0][1:])]
+        self.b_abbina.configure(state="normal" if self.modo_insieme and self.conf_scelto is not None
+                                and self.conf_scelto.vecchio is not None else "disabled")
+
+    def _cambia_abbinamento(self):
+        conf = self.conf_scelto
+        if conf is None or conf.vecchio is None:
+            return
+        vecchio = conf.vecchio.percorso
+        candidati = cp.candidati_per(self.rapporto, vecchio)
+        finestra = tk.Toplevel(self.r)
+        finestra.title(f"A quale file nuovo corrisponde {os.path.basename(vecchio)}?")
+        finestra.geometry("760x460")
+        ttk.Label(finestra, padding=6, wraplength=720, justify="left",
+                  text=f"File vecchio: {vecchio}\nScegli il file del progetto nuovo che è la sua "
+                       f"versione nuova (in cima i più simili). Doppio clic o OK.").pack(fill="x")
+        albero = ttk.Treeview(finestra, columns=("simile", "file"), show="headings")
+        albero.heading("simile", text="Somiglianza", anchor="w")
+        albero.heading("file", text="File del progetto nuovo", anchor="w")
+        albero.column("simile", width=100, stretch=False)
+        albero.column("file", width=600)
+        albero.insert("", "end", iid="nessuno", values=("", "(nessuno: lascialo senza abbinamento)"))
+        radice = self.rapporto.cartella_controllata
+        for punteggio, percorso in candidati:
+            albero.insert("", "end", iid=percorso, values=(f"{punteggio:.0%}",
+                                                          os.path.relpath(percorso, radice)))
+        attuale = conf.nuovo.percorso if conf.nuovo is not None else "nessuno"
+        if albero.exists(attuale):
+            albero.selection_set(attuale)
+            albero.see(attuale)
+        albero.pack(fill="both", expand=True, padx=6)
+
+        def ok(_evento=None):
+            scelta = albero.selection()
+            if not scelta:
+                return
+            self.abbinamenti[vecchio] = None if scelta[0] == "nessuno" else scelta[0]
+            finestra.destroy()
+            self.confronta()
+        albero.bind("<Double-1>", ok)
+        pulsanti = ttk.Frame(finestra, padding=6)
+        pulsanti.pack(fill="x")
+        ttk.Button(pulsanti, text="OK", command=ok).pack(side="right", padx=4)
+        ttk.Button(pulsanti, text="Annulla", command=finestra.destroy).pack(side="right")
 
     # ------------------------------------------------------------ le due versioni
 
@@ -939,7 +1015,7 @@ class Finestra:
         """Mostra la funzione che contiene quella riga, con la riga evidenziata."""
         if not self.rapporto:
             return
-        percorso = os.path.normcase(os.path.abspath(percorso))
+        percorso = os.path.normcase(os.path.abspath(self._traduci(percorso)))
         moduli = list(self.rapporto.indice.values())
         for conf in self.rapporto.confronti:
             moduli += [m for m in (conf.nuovo, conf.vecchio) if m is not None]
@@ -983,17 +1059,32 @@ class Finestra:
         if self.processo is not None:
             return
         comando = self.var_comando.get().strip()
-        percorso = (self.var_nuovo if quale == "nuovo" else self.var_vecchio).get().strip()
-        if not comando or not percorso:
+        percorsi = self._percorsi(self.var_nuovo if quale == "nuovo" else self.var_vecchio)
+        if not comando or not percorsi:
             messagebox.showinfo("Esegui", "Scrivi il comando (es. python main.py) e scegli i file.")
             return
         if not self.rapporto:
             self.confronta()
-        cartella, file = cp.cartella_e_file(percorso)
+            if not self.rapporto:
+                return
+        self._pulisci_copia()
+        try:
+            cartella, file, mappa = cp.dove_eseguire(self.rapporto, quale, percorsi[0])
+        except (cp.ErroreModifica, OSError) as e:
+            messagebox.showerror("Esegui", f"{e}\n\nCon i file vecchi sparsi, il vecchio si esegue in "
+                                           f"una copia del progetto: scegli come Nuovo la cartella "
+                                           f"del progetto (o scrivila in Progetto).")
+            return
+        self.mappa_esecuzione = mappa
+        if mappa:
+            self.copia_temporanea = cartella
         comando_vero = cp.prepara_comando(comando, file)
         self._salva_impostazioni()
         self.txt_out.delete("1.0", "end")
         self.txt_out.insert("end", f"$ {comando_vero}    (cartella {cartella})\n", ("comando",))
+        if mappa:
+            self.txt_out.insert("end", "(copia temporanea del progetto con i file vecchi al loro "
+                                       "posto)\n", ("comando",))
         self.uscita, self.cartella_esecuzione = "", cartella
         self.fermato = False
         try:
@@ -1037,8 +1128,30 @@ class Finestra:
             self.txt_out.tag_add("collegamento", inizio, f"{inizio} lineend")
         self.txt_out.see("end")
 
+    def _traduci(self, percorso):
+        """Un file della copia temporanea del vecchio diventa il file vecchio vero."""
+        reale = os.path.normcase(os.path.realpath(percorso))
+        if reale in self.mappa_esecuzione:
+            return self.mappa_esecuzione[reale].percorso
+        return percorso
+
+    def _pulisci_copia(self):
+        if self.copia_temporanea and os.path.basename(self.copia_temporanea).startswith(
+                "confronta_vecchio_"):
+            import shutil
+            shutil.rmtree(self.copia_temporanea, ignore_errors=True)
+        self.copia_temporanea = None
+        self.mappa_esecuzione = {}
+
+    def _chiudi(self):
+        if self.processo is not None:
+            cp.ferma(self.processo)
+        self._pulisci_copia()
+        self.r.destroy()
+
     def _nel_progetto(self, file):
-        completo = os.path.normcase(os.path.abspath(os.path.join(self.cartella_esecuzione, file)))
+        completo = self._traduci(os.path.join(self.cartella_esecuzione, file))
+        completo = os.path.normcase(os.path.abspath(completo))
         if not self.rapporto:
             return False
         if any(os.path.normcase(m.percorso) == completo for m in self.rapporto.indice.values()):
@@ -1052,7 +1165,7 @@ class Finestra:
             b.configure(state="normal")
         self.b_ferma.configure(state="disabled")
         es = cp.Esecuzione(quale, comando, cartella, None if self.fermato else codice, self.uscita,
-                           time.time() - self.inizio_esecuzione)
+                           time.time() - self.inizio_esecuzione, mappa=self.mappa_esecuzione)
         spiegazione = cp.spiega_esecuzione(es, self.rapporto) if self.rapporto else []
         self.txt_out.insert("end", "\n")
         for i, riga in enumerate(spiegazione):
@@ -1090,7 +1203,8 @@ def avvia(vecchio=None, nuovo=None, comando=None):
         except (AttributeError, OSError):
             pass
     radice = tk.Tk()
-    Finestra(radice, vecchio, nuovo, comando)
+    finestra = Finestra(radice, vecchio, nuovo, comando)
+    radice.protocol("WM_DELETE_WINDOW", finestra._chiudi)
     radice.mainloop()
     return 0
 

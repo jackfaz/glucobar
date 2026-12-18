@@ -23,6 +23,8 @@ Usa solo la libreria standard: funziona senza internet, con Python 3.9 o success
 Uso:
   python confronta_py.py vecchio.py nuovo.py
   python confronta_py.py vecchia_cartella nuova_cartella
+  python confronta_py.py --vecchi calcoli_vecchio.py "genera - Copia.py" --nuovi cartella_progetto
+  python confronta_py.py calcoli_vecchio.py cartella_progetto
   python confronta_py.py vecchio.py nuovo.py --progetto cartella_del_progetto
   python confronta_py.py vecchio.py nuovo.py --html rapporto.html --apri
   python confronta_py.py vecchio.py nuovo.py --diff --solo-differenze
@@ -47,6 +49,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tokenize
 import webbrowser
@@ -172,6 +175,7 @@ class ConfrontoFile:
     vecchio: object
     nuovo: object
     voci: list = field(default_factory=list)
+    abbinamento: str = ""      # perché questo vecchio va con questo nuovo
 
     def conta(self, stato):
         return sum(1 for v in self.voci if v.stato == stato)
@@ -930,6 +934,8 @@ class Rapporto:
     cartella_controllata: str
     indice: dict = field(default_factory=dict)
     esecuzioni: list = field(default_factory=list)
+    radice_nuova: str = ""     # cartella del progetto nuovo (per eseguire il vecchio in una copia)
+    vecchi_sparsi: bool = False  # i vecchi sono file singoli, non un progetto da eseguire così com'è
 
 
 def confronta_file(vecchio, nuovo, progetto=None):
@@ -955,12 +961,195 @@ def confronta_file(vecchio, nuovo, progetto=None):
 
 
 def confronta_cartelle(vecchia, nuova):
-    vecchi = indicizza_cartella(vecchia)
-    nuovi = indicizza_cartella(nuova)
-    per_file_v = {os.path.relpath(m.percorso, vecchia): m for m in vecchi.values()}
-    per_file_n = {os.path.relpath(m.percorso, nuova): m for m in nuovi.values()}
-    confronti = [confronta_moduli(rel.replace("\\", "/"), per_file_v.get(rel), per_file_n.get(rel))
-                 for rel in sorted(set(per_file_v) | set(per_file_n))]
+    return confronta_insieme([vecchia], [nuova])
+
+
+# nomi delle copie: "calcoli - Copia.py", "calcoli (2).py", "calcoli_vecchio.py", "calcoli_v3.py"…
+SUFFISSI_COPIA = re.compile(
+    r"(?:[ _.-]*(?:-\s*)?(?:copia|copy|old|vecchi[oa]|backup|bak|orig(?:inale)?|prima|"
+    r"\(\d+\)|v\d+|\d{6,8}(?:[-_]\d{4,6})?))+$", re.I)
+
+
+def nome_base(percorso):
+    """Il nome del file senza i pezzi aggiunti alle copie: calcoli_vecchio.py -> calcoli.py."""
+    nome = os.path.basename(percorso)
+    nome = re.sub(r"\.(bak|old|orig|txt|backup)$", "", nome, flags=re.I)
+    radice = os.path.splitext(nome)[0]
+    return (SUFFISSI_COPIA.sub("", radice) or radice).lower() + ".py"
+
+
+def somiglianza(a, b):
+    """Da 0 a 1: quanto due file si somigliano (nomi delle funzioni e testo)."""
+    if a is None or b is None:
+        return 0.0
+    na = {f.nome for f in a.funzioni.values() if f.tipo != "modulo"}
+    nb = {f.nome for f in b.funzioni.values() if f.tipo != "modulo"}
+    nomi = len(na & nb) / len(na | nb) if na and nb else 0.0
+    testo = difflib.SequenceMatcher(None, a.righe, b.righe, autojunk=False).quick_ratio() \
+        if a.righe and b.righe else 0.0
+    return 0.7 * nomi + 0.3 * testo if na and nb else testo
+
+
+def espandi(percorsi):
+    """[(percorso assoluto, percorso relativo)] da file e cartelle, e la cartella se è una sola."""
+    percorsi = [os.path.abspath(p) for p in percorsi]
+    if len(percorsi) == 1 and os.path.isdir(percorsi[0]):
+        return [(os.path.abspath(c), r) for c, r in file_python(percorsi[0])], percorsi[0]
+    elenco = []
+    for p in percorsi:
+        if os.path.isdir(p):
+            elenco += [(os.path.abspath(c), os.path.join(os.path.basename(p), r))
+                       for c, r in file_python(p)]
+        else:
+            elenco.append((p, None))
+    sciolti = [p for p, r in elenco if r is None]
+    if sciolti:
+        comune = os.path.commonpath([os.path.dirname(p) for p in sciolti])
+        elenco = [(p, r if r is not None else os.path.relpath(p, comune)) for p, r in elenco]
+    return elenco, None
+
+
+def abbina(vecchi, nuovi, analisi, manuali=None):
+    """Per ogni file vecchio, il file nuovo che gli corrisponde.
+    vecchi, nuovi: [(percorso, relativo)]; analisi(percorso) -> Modulo.
+    Restituisce [(vecchio o None, nuovo o None, motivo)]."""
+    manuali = {os.path.normcase(k): v for k, v in (manuali or {}).items()}
+    liberi = {os.path.normcase(p): (p, r) for p, r in nuovi}
+    coppie, restanti = [], []
+
+    def prendi(chiave):
+        return liberi.pop(os.path.normcase(chiave), (None, None))[0]
+
+    for p, r in vecchi:   # 1. scelti a mano
+        scelto = manuali.get(os.path.normcase(p), "")
+        if scelto == "":
+            restanti.append((p, r))
+        elif scelto is None:
+            coppie.append((p, None, "senza abbinamento (scelto da te)"))
+        else:
+            liberi.pop(os.path.normcase(scelto), None)
+            coppie.append((p, scelto, "scelto da te"))
+    per_rel = {r.replace("\\", "/").lower(): k for k, (_, r) in liberi.items()}
+    ancora = []
+    for p, r in restanti:   # 2. stesso percorso nel progetto
+        k = per_rel.get(r.replace("\\", "/").lower())
+        if k is not None and k in liberi:
+            coppie.append((p, prendi(liberi[k][0]), "stesso percorso"))
+        else:
+            ancora.append((p, r))
+
+    def migliore(p, candidati):
+        if len(candidati) == 1:
+            return candidati[0], None
+        punteggi = sorted(((somiglianza(analisi(p), analisi(c)), c) for c in candidati), reverse=True)
+        return punteggi[0][1], punteggi[0][0]
+
+    for regola, chiave in (("stesso nome", lambda x: os.path.basename(x).lower()),
+                           ("nome simile", nome_base)):   # 3. e 4.
+        restanti, ancora = ancora, []
+        for p, r in restanti:
+            candidati = [q for q, _ in liberi.values() if chiave(q) == chiave(p)]
+            if not candidati:
+                ancora.append((p, r))
+                continue
+            scelto, punteggio = migliore(p, candidati)
+            prendi(scelto)
+            motivo = regola if regola == "stesso nome" else f"nome simile ({os.path.basename(p)})"
+            if punteggio is not None:
+                motivo += f", il più simile tra {len(candidati)} file con quel nome"
+            coppie.append((p, scelto, motivo))
+    for p, r in ancora:   # 5. contenuto simile
+        punteggi = sorted(((somiglianza(analisi(p), analisi(q)), q) for q, _ in liberi.values()),
+                          reverse=True)
+        if punteggi and punteggi[0][0] >= 0.5:
+            coppie.append((p, prendi(punteggi[0][1]), f"contenuto simile ({punteggi[0][0]:.0%})"))
+        else:
+            coppie.append((p, None, "nessun file corrispondente"))
+    coppie += [(None, p, "") for p, _ in liberi.values()]
+    return coppie
+
+
+def candidati_per(rapporto, percorso_vecchio):
+    """I file del progetto nuovo, dal più simile al file vecchio."""
+    vecchio = analizza(percorso_vecchio, "vecchio")
+    return sorted(((somiglianza(vecchio, m), m.percorso) for m in rapporto.indice.values()),
+                  key=lambda x: (-x[0], x[1]))
+
+
+def confronta_insieme(vecchi, nuovi, progetto=None, manuali=None):
+    """Confronta file e cartelle in qualsiasi combinazione: una cartella o dei file vecchi
+    (anche sparsi, con nomi come calcoli_vecchio.py) con la cartella del progetto o dei file nuovi.
+    manuali: {file vecchio: file nuovo (o None)} per gli abbinamenti scelti a mano."""
+    file_v, radice_v = espandi(vecchi)
+    file_n, radice_n = espandi(nuovi)
+    vecchi_assoluti = [p for p, _ in file_v]
+    if radice_n:
+        cartella = radice_n
+        indice = indicizza_cartella(radice_n, escludi=vecchi_assoluti)
+    elif progetto:
+        cartella = progetto
+        indice = indicizza_cartella(progetto, escludi=vecchi_assoluti)
+    else:
+        cartella = os.path.commonpath([os.path.dirname(p) for p, _ in file_n])
+        indice = {}
+        for d in sorted({os.path.dirname(p) for p, _ in file_n}):
+            for f in sorted(os.listdir(d)):
+                completo = os.path.join(d, f)
+                if f.endswith(".py") and os.path.isfile(completo) and os.path.normcase(completo) \
+                        not in {os.path.normcase(v) for v in vecchi_assoluti}:
+                    nome = nome_modulo_da_percorso(os.path.relpath(completo, cartella))
+                    indice[nome] = analizza(completo, nome)
+    per_percorso = {os.path.normcase(m.percorso): m for m in indice.values()}
+
+    def modulo_nuovo(p):
+        chiave = os.path.normcase(os.path.abspath(p))
+        if chiave not in per_percorso:
+            rel = os.path.relpath(p, cartella)
+            nome = nome_modulo_da_percorso(rel if rel.endswith(".py") else nome_base(rel))
+            per_percorso[chiave] = indice[nome] = analizza(p, nome)
+        return per_percorso[chiave]
+
+    cache_v = {}
+
+    def analisi(p):
+        chiave = os.path.normcase(p)
+        if chiave in per_percorso:
+            return per_percorso[chiave]
+        if chiave not in cache_v:
+            cache_v[chiave] = analizza(p, "x")
+        return cache_v[chiave]
+
+    rel_v = dict(file_v)
+    rel_n = dict(file_n)
+    # file vecchi sparsi (non un progetto con le sue cartelle): i file nuovi senza un vecchio
+    # non sono "file nuovi", sono solo il resto del progetto
+    sciolti = radice_v is None or (
+        not any(os.sep in r or "/" in r for _, r in file_v) and any(os.sep in r or "/" in r
+                                                                    for _, r in file_n))
+    confronti = []
+    for v, n, motivo in abbina(file_v, file_n, analisi, manuali):
+        if v is None and sciolti:
+            continue
+        mn = modulo_nuovo(n) if n else None
+        if v is not None:
+            nome_mod = mn.nome if mn else nome_modulo_da_percorso(nome_base(rel_v[v]))
+            mv = analizza(v, nome_mod)
+        else:
+            mv = None
+        rn = (rel_n.get(n) or os.path.relpath(n, cartella)) if n else None
+        rv = rel_v.get(v) if v else None
+        if rv is not None and rn is not None and rv.replace("\\", "/") == rn.replace("\\", "/"):
+            nome = rn.replace("\\", "/")
+        elif rv is None:
+            nome = rn.replace("\\", "/")
+        elif rn is None and not sciolti:
+            nome = rv.replace("\\", "/")   # file rimosso dal progetto
+        else:
+            nome = f"{rv} → {rn if rn else '?'}".replace("\\", "/")
+        conf = confronta_moduli(nome, mv, mn)
+        conf.abbinamento = motivo
+        confronti.append(conf)
+    confronti.sort(key=lambda c: (c.nuovo is None and c.vecchio is not None and sciolti, c.nome))
     # funzioni spostate da un file all'altro
     for c1 in confronti:
         for v in c1.voci:
@@ -976,8 +1165,40 @@ def confronta_cartelle(vecchia, nuova):
                         break
                 if v.nota:
                     break
-    titolo = f"{os.path.relpath(vecchia)}  →  {os.path.relpath(nuova)}"
-    return esegui_controlli(titolo, confronti, nuovi, nuova)
+    descrivi = (lambda ps, r: os.path.relpath(r) if r else
+                (os.path.relpath(ps[0]) if len(ps) == 1 else f"{len(ps)} file"))
+    titolo = f"{descrivi(vecchi, radice_v)}  →  {descrivi(nuovi, radice_n)}"
+    rapporto = esegui_controlli(titolo, confronti, indice, cartella)
+    rapporto.radice_nuova = radice_n or progetto or ""
+    rapporto.vecchi_sparsi = sciolti
+    return rapporto
+
+
+def copia_con_i_vecchi(rapporto):
+    """Una copia del progetto nuovo in una cartella temporanea, con i file vecchi al posto dei
+    loro nuovi: così si può eseguire "il vecchio" anche avendo solo alcuni file vecchi.
+    Restituisce (cartella, {percorso nella copia: Modulo da mostrare})."""
+    radice = rapporto.radice_nuova
+    if not radice:
+        raise ErroreModifica("per eseguire i file vecchi serve la cartella del progetto nuovo")
+    copia = tempfile.mkdtemp(prefix="confronta_vecchio_")
+    ignora = shutil.ignore_patterns(*CARTELLE_IGNORATE, ".confronta_backup", "*.pyc")
+    shutil.copytree(radice, copia, ignore=ignora, dirs_exist_ok=True)
+    mappa = {}
+    for m in rapporto.indice.values():
+        rel = os.path.relpath(m.percorso, radice)
+        if not rel.startswith(".."):
+            mappa[os.path.normcase(os.path.realpath(os.path.join(copia, rel)))] = m
+    for conf in rapporto.confronti:
+        if conf.vecchio is None or conf.nuovo is None:
+            continue
+        rel = os.path.relpath(conf.nuovo.percorso, radice)
+        if rel.startswith(".."):
+            continue
+        destinazione = os.path.join(copia, rel)
+        shutil.copyfile(conf.vecchio.percorso, destinazione)
+        mappa[os.path.normcase(os.path.realpath(destinazione))] = conf.vecchio
+    return copia, mappa
 
 
 def esegui_controlli(titolo, confronti, indice, cartella):
@@ -2053,6 +2274,7 @@ class Esecuzione:
     uscita: str
     durata: float
     spiegazione: list = field(default_factory=list)
+    mappa: dict = field(default_factory=dict)   # file della copia temporanea -> Modulo
 
 
 def prepara_comando(comando, file=None):
@@ -2127,7 +2349,10 @@ def spiega_esecuzione(es, rapporto):
     nostri = []
     for file, riga, funzione in passi:
         completo = os.path.normcase(os.path.abspath(os.path.join(es.cartella, file)))
-        if completo in moduli:
+        reale = os.path.normcase(os.path.realpath(os.path.join(es.cartella, file)))
+        if reale in es.mappa:
+            nostri.append((es.mappa[reale], riga, funzione))
+        elif completo in moduli:
             nostri.append((moduli[completo], riga, funzione))
     if not passi:
         return righe
@@ -2183,6 +2408,8 @@ def testo(rapporto, colori=False, diff=False, solo_differenze=False):
             righe.append(c("31;1", f"### {conf.nome}  (FILE RIMOSSO)"))
         else:
             righe.append(c("1", f"### {conf.nome}"))
+        if conf.abbinamento and conf.abbinamento != "stesso percorso":
+            righe.append(c("36", f"    abbinamento: {conf.abbinamento}"))
         for mod, quale in ((conf.vecchio, "vecchio"), (conf.nuovo, "nuovo")):
             if mod is not None and mod.errore:
                 righe.append(c("31;1", f"    file {quale}: {mod.errore} (riga {mod.riga_errore})"))
@@ -2314,6 +2541,8 @@ def html_rapporto(rapporto):
         etichetta = " (file nuovo)" if conf.vecchio is None else \
             " (file rimosso)" if conf.nuovo is None else ""
         parti.append(f"<div{classe}><h2><code>{e(conf.nome)}</code>{etichetta}</h2>")
+        if conf.abbinamento and conf.abbinamento != "stesso percorso":
+            parti.append(f"<p class='riepilogo'>Abbinamento: {e(conf.abbinamento)}</p>")
         for mod, quale in ((conf.vecchio, "vecchio"), (conf.nuovo, "nuovo")):
             if mod is not None and mod.errore:
                 parti.append(f"<p class='s rimossa'>File {quale}: {e(mod.errore)} "
@@ -2372,16 +2601,32 @@ def cartella_e_file(percorso):
     return os.path.dirname(os.path.abspath(percorso)), os.path.abspath(percorso)
 
 
+def dove_eseguire(rapporto, quale, percorso):
+    """(cartella, file per {file}, mappa) per eseguire il nuovo o il vecchio."""
+    if quale == "vecchio" and rapporto.vecchi_sparsi:
+        cartella, mappa = copia_con_i_vecchi(rapporto)
+        return cartella, None, mappa
+    if rapporto.radice_nuova and quale == "nuovo":
+        return rapporto.radice_nuova, None, {}
+    cartella, file = cartella_e_file(percorso)
+    return cartella, file, {}
+
+
 def esegui_entrambi(rapporto, vecchio, nuovo, comando, timeout=None):
-    """Esegue il nuovo; se fallisce, anche il vecchio, per confrontare."""
-    cartella, file = cartella_e_file(nuovo)
+    """Esegue il nuovo; se fallisce, anche il vecchio, per confrontare. Se i vecchi sono
+    file sparsi, il vecchio si esegue in una copia del progetto con i file vecchi al loro posto."""
+    cartella, file, mappa = dove_eseguire(rapporto, "nuovo", nuovo)
     es = esegui(prepara_comando(comando, file), cartella, "nuovo", timeout)
     es.spiegazione = spiega_esecuzione(es, rapporto)
     rapporto.esecuzioni.append(es)
-    if es.codice != 0 and (os.path.isdir(vecchio) or "{file}" in comando):
-        cartella, file = cartella_e_file(vecchio)
+    if es.codice != 0 and (rapporto.vecchi_sparsi or os.path.isdir(vecchio) or "{file}" in comando):
+        cartella, file, mappa = dove_eseguire(rapporto, "vecchio", vecchio)
         ev = esegui(prepara_comando(comando, file), cartella, "vecchio", timeout)
+        ev.mappa = mappa
         ev.spiegazione = spiega_esecuzione(ev, rapporto)
+        if mappa:
+            ev.spiegazione.insert(0, "eseguito in una copia del progetto con i file vecchi al loro "
+                                     f"posto ({cartella})")
         rapporto.esecuzioni.append(ev)
     return rapporto.esecuzioni
 
@@ -2408,6 +2653,11 @@ def main(argv=None):
                     "differenze e probabili cause dei guasti.")
     parser.add_argument("vecchio", nargs="?", help="file o cartella della versione che funzionava")
     parser.add_argument("nuovo", nargs="?", help="file o cartella della versione nuova")
+    parser.add_argument("--vecchi", nargs="+", metavar="FILE",
+                        help="più file vecchi, anche sparsi (es. calcoli_vecchio.py): ognuno viene "
+                             "abbinato al file del nuovo con lo stesso nome o il contenuto più simile")
+    parser.add_argument("--nuovi", nargs="+", metavar="FILE",
+                        help="più file nuovi (oppure la cartella del progetto)")
     parser.add_argument("--progetto", help="cartella del progetto in cui cercare chi usa il file nuovo")
     parser.add_argument("--html", metavar="FILE", help="salva anche un rapporto HTML")
     parser.add_argument("--apri", action="store_true", help="apre il rapporto HTML nel browser")
@@ -2424,23 +2674,30 @@ def main(argv=None):
     parser.add_argument("--finestra", action="store_true",
                         help="apre la finestra per confrontare e spostare le funzioni")
     args = parser.parse_args(argv)
+    posizionali = [p for p in (args.vecchio, args.nuovo) if p]
+    if args.vecchi:   # con --vecchi, i percorsi senza opzione sono il nuovo
+        vecchi, nuovi = args.vecchi, args.nuovi or posizionali
+    else:
+        vecchi = posizionali[:1]
+        nuovi = args.nuovi or posizionali[1:]
     if args.finestra:
-        return apri_finestra(args.vecchio, args.nuovo, args.esegui)
-    if not args.vecchio or not args.nuovo:
+        return apri_finestra(" | ".join(vecchi) or None, " | ".join(nuovi) or None, args.esegui)
+    if not vecchi or not nuovi:
         parser.error("servono il vecchio e il nuovo (o nessun argomento, per aprire la finestra)")
 
-    for p in (args.vecchio, args.nuovo):
+    for p in vecchi + nuovi:
         if not os.path.exists(p):
             parser.error(f"non trovo '{p}'")
-    if os.path.isdir(args.vecchio) != os.path.isdir(args.nuovo):
-        parser.error("servono due file oppure due cartelle, non uno e uno")
-    if os.path.isdir(args.nuovo):
-        rapporto = confronta_cartelle(args.vecchio, args.nuovo)
+    if len(vecchi) == 1 and len(nuovi) == 1 and os.path.isfile(vecchi[0]) and os.path.isfile(nuovi[0]):
+        rapporto = confronta_file(vecchi[0], nuovi[0], args.progetto)
     else:
-        rapporto = confronta_file(args.vecchio, args.nuovo, args.progetto)
+        rapporto = confronta_insieme(vecchi, nuovi, args.progetto)
 
     if args.esegui:
-        esegui_entrambi(rapporto, args.vecchio, args.nuovo, args.esegui, args.timeout)
+        esegui_entrambi(rapporto, vecchi[0], nuovi[0], args.esegui, args.timeout)
+        for es in rapporto.esecuzioni:   # la copia temporanea per il vecchio non serve più
+            if es.mappa and os.path.basename(es.cartella).startswith("confronta_vecchio_"):
+                shutil.rmtree(es.cartella, ignore_errors=True)
 
     colori = not args.senza_colori and sys.stdout.isatty() and "NO_COLOR" not in os.environ
     if colori and os.name == "nt":

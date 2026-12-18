@@ -580,5 +580,109 @@ class ModificheNelProgettoTest(unittest.TestCase):
         self.assertEqual(self.leggi("main.py"), prima)
 
 
+class FileSparsiTest(unittest.TestCase):
+    """Solo alcuni file vecchi, sparsi e con nomi da copia, contro la cartella del progetto."""
+
+    def setUp(self):
+        self.cartella = tempfile.TemporaryDirectory()
+        base = self.cartella.name
+        self.progetto = os.path.join(base, "progetto")
+        self.vecchi = os.path.join(base, "vecchi")
+        for nome, testo in PDF_V1.items():
+            percorso = os.path.join(self.progetto, nome)
+            os.makedirs(os.path.dirname(percorso), exist_ok=True)
+            testo = textwrap.dedent(testo)
+            if nome.endswith("config.py"):
+                testo = testo.replace("16", "20")
+            with open(percorso, "w", encoding="utf-8") as f:
+                f.write(testo)
+        os.makedirs(os.path.join(self.progetto, "pdfapp/strumenti"))
+        for nome, testo in (("pdfapp/utils.py", "def pulisci(t):\n    return t.strip()\n"),
+                            ("pdfapp/strumenti/utils.py",
+                             "def margine():\n    return 20\n\n\ndef colonne():\n    return 5\n")):
+            with open(os.path.join(self.progetto, nome), "w", encoding="utf-8") as f:
+                f.write(testo)
+        os.makedirs(self.vecchi)
+        for nome, testo in (("config - Copia.py", "MAX_IMMAGINI = 16  # immagini per pagina\n"),
+                            ("utils.py", "def margine():\n    return 20\n\n\ndef colonne():\n"
+                                         "    return 4\n"),
+                            ("genera.py.bak", textwrap.dedent(PDF_V1["pdfapp/genera.py"])),
+                            ("appunti.py", "def niente_a_che_fare():\n    pass\n")):
+            with open(os.path.join(self.vecchi, nome), "w", encoding="utf-8") as f:
+                f.write(testo)
+        self.file_vecchi = sorted(os.path.join(self.vecchi, n) for n in os.listdir(self.vecchi))
+
+    def tearDown(self):
+        self.cartella.cleanup()
+
+    def test_nome_base(self):
+        for nome in ("calcoli_vecchio.py", "calcoli - Copia.py", "calcoli (2).py", "calcoli.py.bak",
+                     "Calcoli_v3.py", "calcoli_20240131.py", "calcoli - Copia (2).py", "calcoli_old.py"):
+            self.assertEqual(confronta_py.nome_base(nome), "calcoli.py", nome)
+        self.assertEqual(confronta_py.nome_base("app_utils.py"), "app_utils.py")
+
+    def test_abbina_i_file_sparsi(self):
+        rapporto = confronta_py.confronta_insieme(self.file_vecchi, [self.progetto])
+        abbinati = {c.nome: c.abbinamento for c in rapporto.confronti}
+        self.assertEqual(abbinati, {
+            "config - Copia.py → pdfapp/config.py": "nome simile (config - Copia.py)",
+            "genera.py.bak → pdfapp/genera.py": "nome simile (genera.py.bak)",
+            "utils.py → pdfapp/strumenti/utils.py": "stesso nome, il più simile tra 2 file con quel nome",
+            "appunti.py → ?": "nessun file corrispondente",
+        })
+        self.assertTrue(rapporto.vecchi_sparsi)
+        config = next(c for c in rapporto.confronti if c.nome.startswith("config"))
+        self.assertEqual(config.voci[0].stato, "valore")
+        self.assertEqual(rapporto.file_controllati, 7)
+        testo = "\n".join(p.messaggio for p in rapporto.problemi)
+        self.assertIn("questa lista ha 16 elementi", testo)
+
+    def test_abbinamento_scelto_a_mano(self):
+        appunti = os.path.join(self.vecchi, "appunti.py")
+        utils = os.path.join(self.vecchi, "utils.py")
+        rapporto = confronta_py.confronta_insieme(
+            self.file_vecchi, [self.progetto],
+            manuali={appunti: os.path.join(self.progetto, "pdfapp/utils.py"), utils: None})
+        abbinati = {c.nome: c.abbinamento for c in rapporto.confronti}
+        self.assertEqual(abbinati["appunti.py → pdfapp/utils.py"], "scelto da te")
+        self.assertEqual(abbinati["utils.py → ?"], "senza abbinamento (scelto da te)")
+        candidati = confronta_py.candidati_per(rapporto, utils)
+        self.assertEqual(os.path.relpath(candidati[0][1], self.progetto),
+                         os.path.join("pdfapp", "strumenti", "utils.py"))
+
+    def test_esegue_il_vecchio_in_una_copia(self):
+        rapporto = confronta_py.confronta_insieme(self.file_vecchi, [self.progetto])
+        comando = f'"{sys.executable}" main.py'
+        nuovo, vecchio = confronta_py.esegui_entrambi(rapporto, self.file_vecchi[0], self.progetto,
+                                                      comando, timeout=60)
+        self.assertNotEqual(nuovo.codice, 0)
+        self.assertEqual(vecchio.codice, 0)
+        self.assertIn("copia del progetto con i file vecchi", vecchio.spiegazione[0])
+        self.assertTrue(os.path.basename(vecchio.cartella).startswith("confronta_vecchio_"))
+        with open(os.path.join(vecchio.cartella, "pdfapp/config.py"), encoding="utf-8") as f:
+            self.assertIn("MAX_IMMAGINI = 16", f.read())
+        with open(os.path.join(self.progetto, "pdfapp/config.py"), encoding="utf-8") as f:
+            self.assertIn("MAX_IMMAGINI = 20", f.read())   # il progetto vero non si tocca
+        import shutil
+        shutil.rmtree(vecchio.cartella)
+
+    def test_un_file_vecchio_contro_la_cartella(self):
+        rapporto = confronta_py.confronta_insieme([os.path.join(self.vecchi, "config - Copia.py")],
+                                                  [self.progetto])
+        self.assertEqual([c.nome for c in rapporto.confronti], ["config - Copia.py → pdfapp/config.py"])
+
+    def test_cartelle_complete_mostrano_file_nuovi_e_rimossi(self):
+        vecchia = os.path.join(self.cartella.name, "v1")
+        import shutil
+        shutil.copytree(self.progetto, vecchia)
+        os.remove(os.path.join(vecchia, "pdfapp/utils.py"))
+        with open(os.path.join(vecchia, "pdfapp/vecchio_modulo.py"), "w", encoding="utf-8") as f:
+            f.write("def tolta():\n    pass\n")
+        rapporto = confronta_py.confronta_cartelle(vecchia, self.progetto)
+        stati = {c.nome: (c.vecchio is None, c.nuovo is None) for c in rapporto.confronti if c.cambiato}
+        self.assertEqual(stati, {"pdfapp/utils.py": (True, False),
+                                 "pdfapp/vecchio_modulo.py": (False, True)})
+
+
 if __name__ == "__main__":
     unittest.main()

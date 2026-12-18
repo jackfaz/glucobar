@@ -9,7 +9,14 @@ rinominato o cambiato, e poi cerca nel codice nuovo le cause tipiche di un guast
   * chiamate con argomenti che non vanno più bene per la firma nuova
     (parametro aggiunto, tolto o rinominato);
   * `self.metodo()` quando la classe non ha più quel metodo;
-  * funzioni definite due volte nello stesso file (vale solo l'ultima).
+  * funzioni definite due volte nello stesso file (vale solo l'ultima);
+  * numeri cambiati in un punto ma non negli altri (un limite da 16 a 20, mentre una
+    lista ha ancora 16 elementi o un messaggio dice ancora "16").
+
+Con --esegui avvia anche il programma e dice in quale file, riga e funzione si ferma,
+e se quella funzione è cambiata rispetto alla versione vecchia. Con la finestra
+(confronta_gui.py) si possono copiare funzioni intere o solo pezzi da una versione
+all'altra; prima di ogni modifica viene salvata una copia in .confronta_backup/.
 
 Usa solo la libreria standard: funziona senza internet, con Python 3.9 o successivo.
 
@@ -19,7 +26,9 @@ Uso:
   python confronta_py.py vecchio.py nuovo.py --progetto cartella_del_progetto
   python confronta_py.py vecchio.py nuovo.py --html rapporto.html --apri
   python confronta_py.py vecchio.py nuovo.py --diff --solo-differenze
-  python confronta_py.py        (senza argomenti: finestre per scegliere i file)
+  python confronta_py.py vecchio.py nuovo.py --esegui "python {file}"
+  python confronta_py.py vecchia nuova --esegui "python main.py" --timeout 120
+  python confronta_py.py        (senza argomenti: apre la finestra, vedi confronta_gui.py)
 
 Con due file controlla anche gli altri .py nella cartella del file nuovo (chi lo
 importa); con --progetto controlla tutta la cartella indicata, sottocartelle comprese.
@@ -32,11 +41,16 @@ import builtins
 import difflib
 import hashlib
 import html
+import io
 import os
+import re
+import shutil
+import subprocess
 import sys
-import tempfile
+import time
 import tokenize
 import webbrowser
+from collections import Counter
 from dataclasses import dataclass, field
 
 CARTELLE_IGNORATE = {".git", ".hg", ".svn", "__pycache__", "venv", ".venv", "env", ".env",
@@ -91,6 +105,10 @@ class Funzione:
     sorgente: str          # testo originale, per il diff
     decoratori: list
     parametri: object = None   # Parametri, o None se non si possono controllare le chiamate
+    inizio: int = 0            # prima riga nel file, compresi decoratori e commenti sopra
+    fine: int = 0              # ultima riga nel file
+    rientro: str = ""          # spazi prima della def
+    numeri: object = None      # Counter dei numeri scritti nel codice
 
     @property
     def nome_breve(self):
@@ -121,6 +139,9 @@ class Modulo:
     duplicati: list = field(default_factory=list)
     legami: dict = field(default_factory=dict)        # nome -> quante volte è assegnato nel file
     legami_modulo: dict = field(default_factory=dict)  # nome -> quante def/class di modulo
+    codifica: str = "utf-8"
+    a_capo: str = "\n"
+    finale_a_capo: bool = True
 
     @property
     def pacchetto(self):
@@ -164,13 +185,21 @@ class ConfrontoFile:
 
 # ---------------------------------------------------------------- lettura dei file
 
-def leggi(percorso):
+def leggi(percorso, dettagli=False):
+    """Il testo del file; con dettagli anche codifica, tipo di a capo e a capo finale."""
+    with open(percorso, "rb") as f:
+        dati = f.read()
     try:
-        with tokenize.open(percorso) as f:
-            return f.read()
-    except (SyntaxError, UnicodeDecodeError):
-        with open(percorso, encoding="latin-1") as f:
-            return f.read()
+        codifica = tokenize.detect_encoding(io.BytesIO(dati).readline)[0]
+        testo = dati.decode(codifica)
+    except (SyntaxError, UnicodeDecodeError, LookupError):
+        codifica, testo = "latin-1", dati.decode("latin-1")
+    if codifica == "utf-8-sig":
+        testo = testo.lstrip("\ufeff")
+    a_capo = "\r\n" if "\r\n" in testo else "\n"
+    finale = testo.endswith(("\n", "\r"))
+    testo = testo.replace("\r\n", "\n").replace("\r", "\n")
+    return (testo, codifica, a_capo, finale) if dettagli else testo
 
 
 def descrizione_di(nodo, righe):
@@ -212,6 +241,28 @@ def impronta(testo):
     return hashlib.sha1(testo.encode("utf-8")).hexdigest()
 
 
+def numeri_in(nodi):
+    numeri = Counter()
+    for nodo in nodi:
+        for n in ast.walk(nodo):
+            if isinstance(n, ast.Constant) and type(n.value) in (int, float):
+                numeri[n.value] += 1
+            elif isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub) \
+                    and isinstance(n.operand, ast.Constant) and type(n.operand.value) in (int, float):
+                numeri[-n.operand.value] += 1
+                numeri[n.operand.value] -= 1
+    return +numeri
+
+
+def estensione(nodo, righe):
+    """(prima riga, ultima riga, rientro): decoratori e commenti attaccati sopra compresi."""
+    inizio = min([nodo.lineno] + [d.lineno for d in getattr(nodo, "decorator_list", [])])
+    while inizio > 1 and righe[inizio - 2].strip().startswith("#"):
+        inizio -= 1
+    riga = righe[nodo.lineno - 1]
+    return inizio, nodo.end_lineno, riga[:len(riga) - len(riga.lstrip())]
+
+
 def crea_funzione(nodo, nome, tipo, righe, sorgente, in_classe):
     decoratori = [nome_decoratore(d) for d in nodo.decorator_list]
     firma = f"({ast.unparse(nodo.args)})"
@@ -226,7 +277,8 @@ def crea_funzione(nodo, nome, tipo, righe, sorgente, in_classe):
         parametri = Parametri.da_ast(nodo.args, salta_primo=in_classe and not statico)
     return Funzione(nome, tipo, firma, descrizione_di(nodo, righe), nodo.lineno,
                     impronta("\n".join(decoratori) + firma + corpo), corpo,
-                    ast.get_source_segment(sorgente, nodo) or "", decoratori, parametri)
+                    ast.get_source_segment(sorgente, nodo) or "", decoratori, parametri,
+                    *estensione(nodo, righe), numeri_in([nodo]))
 
 
 def crea_classe(nodo, nome, righe, sorgente):
@@ -239,7 +291,38 @@ def crea_classe(nodo, nome, righe, sorgente):
     sorgente_breve = "\n".join(righe[nodo.lineno - 1:nodo.lineno]) + "\n" + corpo
     return Funzione(nome, "classe", firma, descrizione_di(nodo, righe), nodo.lineno,
                     impronta("\n".join(decoratori) + firma + corpo), corpo, sorgente_breve,
-                    decoratori)
+                    decoratori, None, *estensione(nodo, righe), numeri_in(resto))
+
+
+COSTANTE = re.compile(r"^_*[A-Z][A-Z0-9_]*$")
+CODICE_SCIOLTO = "(codice fuori dalle funzioni)"
+
+
+def crea_costante(stmt, prefisso, righe, sorgente):
+    """NOME_IN_MAIUSCOLO = valore, nel modulo o in una classe."""
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        bersaglio = stmt.targets[0]
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        bersaglio = stmt.target
+    else:
+        return None
+    if not isinstance(bersaglio, ast.Name) or not COSTANTE.match(bersaglio.id):
+        return None
+    valore = ast.unparse(stmt.value)
+    breve = valore if len(valore) <= 70 else valore[:67] + "..."
+    descrizione = ""
+    coda = righe[stmt.end_lineno - 1][stmt.end_col_offset:].strip() if stmt.end_col_offset else ""
+    if coda.startswith("#"):
+        descrizione = coda.lstrip("#").strip()
+    else:
+        i, commenti = stmt.lineno - 2, []
+        while i >= 0 and righe[i].strip().startswith("#"):
+            commenti.insert(0, righe[i].strip().lstrip("#").strip())
+            i -= 1
+        descrizione = " ".join(c for c in commenti if c)
+    return Funzione(prefisso + bersaglio.id, "costante", f" = {breve}", descrizione, stmt.lineno,
+                    impronta(valore), valore, ast.get_source_segment(sorgente, stmt) or "", [],
+                    None, *estensione(stmt, righe), numeri_in([stmt.value]))
 
 
 def blocchi_figli(stmt):
@@ -312,7 +395,7 @@ def analizza(percorso, nome_modulo):
     """Legge un file .py e ne ricava funzioni, classi e nomi definiti."""
     mod = Modulo(os.path.abspath(percorso), nome_modulo)
     try:
-        sorgente = leggi(percorso)
+        sorgente, mod.codifica, mod.a_capo, mod.finale_a_capo = leggi(percorso, dettagli=True)
     except OSError as e:
         mod.errore = f"impossibile leggere il file: {e}"
         return mod
@@ -330,7 +413,7 @@ def analizza(percorso, nome_modulo):
     mod.dinamico = "globals()" in sorgente
 
     def visita(blocco, prefisso, classe):
-        visti = {}
+        visti, costanti_viste = {}, set()
         for stmt in blocco:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 nome = prefisso + stmt.name
@@ -366,6 +449,10 @@ def analizza(percorso, nome_modulo):
                 else:
                     _salva(crea_funzione(stmt, nome, "funzione", mod.righe, sorgente, False), duplicato)
             else:
+                costante = crea_costante(stmt, prefisso, mod.righe, sorgente)
+                if costante is not None:   # assegnata due volte: vale l'ultima, come in Python
+                    _salva(costante, costante.nome in costanti_viste)
+                    costanti_viste.add(costante.nome)
                 if classe is None and not prefisso:
                     mod.nomi_globali |= nomi_assegnati(stmt)
                     if isinstance(stmt, ast.ImportFrom) and any(a.name == "*" for a in stmt.names):
@@ -379,6 +466,16 @@ def analizza(percorso, nome_modulo):
             mod.funzioni[voce.nome] = voce
 
     visita(mod.albero.body, "", None)
+    sciolto = [s for s in senza_docstring(mod.albero.body)
+               if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+               and crea_costante(s, "", mod.righe, sorgente) is None]
+    if sciolto:
+        testo_sciolto = "\n".join(ast.get_source_segment(sorgente, s) or "" for s in sciolto)
+        sciolta = Funzione(
+            CODICE_SCIOLTO, "modulo", "", "import, variabili e codice eseguito all'avvio del file",
+            sciolto[0].lineno, impronta("\n".join(ast.unparse(s) for s in sciolto)),
+            "\n".join(ast.unparse(s) for s in sciolto), testo_sciolto, [], numeri=numeri_in(sciolto))
+        mod.funzioni = {CODICE_SCIOLTO: sciolta, **mod.funzioni}
     for n in ast.walk(mod.albero):  # `global x` in una funzione crea x nel modulo
         if isinstance(n, ast.Global):
             mod.nomi_globali.update(n.names)
@@ -406,6 +503,8 @@ def confronta_moduli(nome, vecchio, nuovo):
         fv = vecchie.get(chiave)
         if fv is None:
             conf.voci.append(Voce("aggiunta", None, fn))
+        elif fv.tipo == "costante" and fv.impronta != fn.impronta:
+            conf.voci.append(Voce("valore", fv, fn))
         elif fv.firma != fn.firma:
             compatibile = firma_compatibile(fv.parametri, fn.parametri)
             conf.voci.append(Voce("firma", fv, fn, "compatibile: le chiamate scritte per la firma "
@@ -454,7 +553,7 @@ def firma_compatibile(vecchi, nuovi):
 
 
 def simile(a, b):
-    if a.tipo != b.tipo:
+    if a.tipo != b.tipo or a.tipo == "modulo":
         return 0.0
     if a.impronta == b.impronta or (a.corpo and a.corpo == b.corpo):
         return 1.0
@@ -495,7 +594,8 @@ def nome_modulo_da_percorso(relativo):
 def file_python(cartella):
     for radice, cartelle, files in os.walk(cartella):
         cartelle[:] = sorted(c for c in cartelle
-                             if c not in CARTELLE_IGNORATE and not c.endswith(".egg-info"))
+                             if c not in CARTELLE_IGNORATE and not c.endswith(".egg-info")
+                             and not c.startswith("."))
         for f in sorted(files):
             if f.endswith(".py"):
                 completo = os.path.join(radice, f)
@@ -575,7 +675,7 @@ def controlla_chiamata(call, p):
 
 def funzione_di_modulo(m, nome):
     f = m.funzioni.get(nome)
-    return f if f and "." not in f.nome else None
+    return f if f and "." not in f.nome and f.tipo != "costante" else None
 
 
 def membri_classe(mod, nome_classe, visti=None):
@@ -772,7 +872,7 @@ def usi_da_verificare(confronti, indice, gia_segnalati):
                                       f"{firma_breve(v.vecchia)} → {firma_breve(v.nuova)}")
             else:
                 continue
-            if not f.nome_breve.startswith("__"):
+            if not f.nome_breve.startswith("__") and f.tipo != "modulo":
                 cercati.setdefault(f.nome_breve, (motivo, f.tipo, sede))
     problemi = []
     for mod in indice.values():
@@ -798,6 +898,7 @@ def usi_da_verificare(confronti, indice, gia_segnalati):
             if n.lineno not in righe:
                 righe.append(n.lineno)
         for (nome, testo_uso), righe in trovati.items():
+            righe = sorted(righe)
             altre = f" (anche alle righe {', '.join(map(str, righe[1:]))})" if len(righe) > 1 else ""
             problemi.append(Problema(VERIFICARE, nomefile, righe[0],
                                      f"usa '{testo_uso}'{altre}: {cercati[nome][0]}"))
@@ -813,6 +914,8 @@ class Rapporto:
     problemi: list
     file_controllati: int
     cartella_controllata: str
+    indice: dict = field(default_factory=dict)
+    esecuzioni: list = field(default_factory=list)
 
 
 def confronta_file(vecchio, nuovo, progetto=None):
@@ -869,8 +972,402 @@ def esegui_controlli(titolo, confronti, indice, cartella):
         problemi += controlla_modulo(mod, indice)
     segnalati = {(p.file, p.riga) for p in problemi}
     problemi += usi_da_verificare(confronti, indice, segnalati)
+    problemi += controlla_numeri(numeri_cambiati(confronti), indice)
     problemi.sort(key=lambda p: (ORDINE_GRAVITA[p.gravita], p.file, p.riga))
-    return Rapporto(titolo, confronti, problemi, len(indice), cartella)
+    return Rapporto(titolo, confronti, problemi, len(indice), cartella, indice)
+
+
+# ---------------------------------------------------------------- numeri cambiati
+
+NUMERI_BANALI = {0, 1, 2, -1}
+
+
+def mostra_numero(n):
+    return repr(n)
+
+
+def solo_struttura(f):
+    """Il codice con i numeri tolti: uguale prima e dopo se sono cambiati solo i numeri."""
+    return re.sub(r"(?<![\w.])\d[\d_]*(?:\.\d*)?(?:[eE][-+]?\d+)?", "N", f.firma + "\n" + f.corpo)
+
+
+def numeri_cambiati(confronti):
+    """Le voci in cui un numero è stato sostituito da un altro (es. un limite da 16 a 20):
+    costanti con il valore cambiato, o funzioni in cui sono cambiati solo dei numeri."""
+    cambi = []
+    for conf in confronti:
+        for v in conf.voci:
+            if v.vecchia is None or v.nuova is None or v.stato in ("uguale", "descrizione"):
+                continue
+            if v.vecchia.numeri is None or v.nuova.numeri is None:
+                continue
+            if v.nuova.tipo != "costante" and \
+                    solo_struttura(v.vecchia) != solo_struttura(v.nuova):
+                continue   # codice riscritto: i numeri cambiati lì sono un dettaglio, non un limite
+            tolti = sorted(n for n in v.vecchia.numeri - v.nuova.numeri if n not in NUMERI_BANALI)
+            aggiunti = sorted(n for n in v.nuova.numeri - v.vecchia.numeri if n not in NUMERI_BANALI)
+            if tolti and aggiunti:
+                cambi.append((conf, v, tolti, aggiunti))
+    return cambi
+
+
+def controlla_numeri(cambi, indice):
+    """Se un numero è cambiato in un punto, dove è rimasto il valore vecchio?
+    Tipico: il limite passa da 16 a 20 ma una lista, un range() o un controllo usano ancora 16."""
+    cercati = {}   # numero -> [(spiegazione, file in cui cercare o None = ovunque)]
+    for conf, v, tolti, aggiunti in cambi:
+        dove = v.nuova.nome if v.nuova.tipo != "modulo" else f"codice fuori dalle funzioni di {conf.nome}"
+        # una costante con nome è un limite del programma: si cerca ovunque;
+        # un numero cambiato dentro una funzione solo nello stesso file
+        ambito = None if v.nuova.tipo == "costante" else os.path.normcase(conf.nuovo.percorso)
+        for n in tolti:
+            cercati.setdefault(n, []).append((f"in '{dove}' {mostra_numero(n)} è diventato "
+                                              f"{', '.join(mostra_numero(a) for a in aggiunti)}",
+                                              ambito))
+    problemi = []
+    if not cercati:
+        return problemi
+    for mod in indice.values():
+        if mod.albero is None:
+            continue
+        qui = {n: next(sp for sp, ambito in voci if ambito in (None, os.path.normcase(mod.percorso)))
+               for n, voci in cercati.items()
+               if any(ambito in (None, os.path.normcase(mod.percorso)) for _, ambito in voci)}
+        if not qui:
+            continue
+        nomefile = os.path.relpath(mod.percorso)
+        trovati = {}   # (tipo, numero) -> righe
+
+        def trova(tipo, n, riga):
+            righe = trovati.setdefault((tipo, n), [])
+            if riga not in righe:
+                righe.append(riga)
+
+        for nodo in ast.walk(mod.albero):
+            if isinstance(nodo, ast.Constant):
+                valore = nodo.value
+                for n in qui:
+                    if type(valore) in (int, float) and valore == n:
+                        trova("uguale", n, nodo.lineno)
+                    elif type(valore) is int and type(n) is int and n >= 10 and valore == n - 1:
+                        trova("meno1", n, nodo.lineno)
+                    elif isinstance(valore, str) and re.search(
+                            rf"(?<![\d.]){re.escape(mostra_numero(n))}(?![\d.])", valore):
+                        trova("testo", n, nodo.lineno)
+            elif isinstance(nodo, (ast.List, ast.Tuple)):
+                for n in qui:
+                    if type(n) is int and n >= 4 and len(nodo.elts) == n:
+                        trova("lista", n, nodo.lineno)
+        for (tipo, n), righe in sorted(trovati.items(), key=lambda x: min(x[1])):
+            righe = sorted(righe)
+            altre = f" (anche alle righe {', '.join(map(str, righe[1:]))})" if len(righe) > 1 else ""
+            testo_n = mostra_numero(n)
+            messaggio = {
+                "uguale": f"c'è ancora il numero {testo_n}{altre}: {qui[n]}. "
+                          f"Se è lo stesso limite, va cambiato anche qui",
+                "meno1": f"c'è il numero {mostra_numero(n - 1)} (= {testo_n} − 1, spesso l'ultimo "
+                         f"indice o un controllo con >){altre}: {qui[n]}",
+                "lista": f"questa lista ha {testo_n} elementi{altre}: {qui[n]}. "
+                         f"Se ne serve uno per ogni elemento, ora ne mancano",
+                "testo": f"un testo contiene '{testo_n}'{altre}: {qui[n]}",
+            }[tipo]
+            problemi.append(Problema(VERIFICARE, nomefile, righe[0], messaggio))
+    return problemi
+
+
+# ---------------------------------------------------------------- modifiche ai file
+
+class ErroreModifica(Exception):
+    pass
+
+
+def testo_entita(mod, f):
+    if not f.inizio:
+        raise ErroreModifica("questa parte non è un blocco unico e non si può copiare")
+    return mod.righe[f.inizio - 1:f.fine]
+
+
+def sposta_rientro(righe, da, a):
+    """Cambia il rientro delle righe da `da` ad `a` (le righe vuote restano vuote)."""
+    if da == a:
+        return list(righe)
+    risultato = []
+    for r in righe:
+        if not r.strip():
+            risultato.append("")
+        elif r.startswith(da):
+            risultato.append(a + r[len(da):])
+        else:
+            risultato.append(r)
+    return risultato
+
+
+def righe_confronto(mod_v, fv, mod_n, fn):
+    """Le righe delle due versioni di una voce, pronte per il confronto riga per riga."""
+    if fv.inizio and fn.inizio:
+        rv, rn = testo_entita(mod_v, fv), testo_entita(mod_n, fn)
+        if fv.rientro != fn.rientro:
+            rv = sposta_rientro(rv, fv.rientro, fn.rientro)
+        return rv, rn
+    return fv.sorgente.splitlines(), fn.sorgente.splitlines()
+
+
+def blocchi(righe_v, righe_n):
+    """I blocchi di righe diverse: (tipo, i1, i2, j1, j2) come difflib."""
+    return [op for op in difflib.SequenceMatcher(None, righe_v, righe_n, autojunk=False)
+            .get_opcodes() if op[0] != "equal"]
+
+
+def controlla_aggiornato(mod):
+    try:
+        attuale = leggi(mod.percorso).split("\n")
+    except OSError as e:
+        raise ErroreModifica(f"impossibile leggere {mod.percorso}: {e}")
+    if attuale[-1:] == [""]:
+        attuale.pop()
+    if attuale != mod.righe:
+        raise ErroreModifica(f"{os.path.basename(mod.percorso)} è stato cambiato da un altro "
+                             f"programma: premi 'Confronta' per rileggerlo")
+
+
+def sostituisci_entita(da_mod, da_f, a_mod, a_f):
+    """Mette in a_mod la versione di da_f al posto di a_f. Restituisce le righe nuove del file."""
+    controlla_aggiornato(a_mod)
+    testo = sposta_rientro(testo_entita(da_mod, da_f), da_f.rientro, a_f.rientro)
+    return a_mod.righe[:a_f.inizio - 1] + testo + a_mod.righe[a_f.fine:]
+
+
+def applica_blocco(mod_v, fv, mod_n, fn, numero, verso="nuovo"):
+    """Copia un solo blocco di righe diverse (numero = posizione in blocchi() delle righe di
+    righe_confronto) dal vecchio al nuovo (verso="nuovo") o dal nuovo al vecchio.
+    Restituisce (modulo da scrivere, righe nuove del file)."""
+    if not (fv.inizio and fn.inizio):
+        raise ErroreModifica("questa parte non si può copiare a blocchi")
+    controlla_aggiornato(mod_n if verso == "nuovo" else mod_v)
+    rv, rn = righe_confronto(mod_v, fv, mod_n, fn)
+    elenco = blocchi(rv, rn)
+    if not 0 <= numero < len(elenco):
+        raise ErroreModifica("il blocco scelto non esiste più: premi 'Confronta'")
+    _, i1, i2, j1, j2 = elenco[numero]
+    if verso == "nuovo":
+        nuove = rn[:j1] + rv[i1:i2] + rn[j2:]
+        return mod_n, mod_n.righe[:fn.inizio - 1] + nuove + mod_n.righe[fn.fine:]
+    nuove = sposta_rientro(rv[:i1] + rn[j1:j2] + rv[i2:], fn.rientro, fv.rientro)
+    return mod_v, mod_v.righe[:fv.inizio - 1] + nuove + mod_v.righe[fv.fine:]
+
+
+def inserisci_entita(da_mod, da_f, a_mod):
+    """Copia in a_mod una voce che lì non c'è, nella stessa posizione che ha in da_mod."""
+    controlla_aggiornato(a_mod)
+    testo = testo_entita(da_mod, da_f)
+    genitore = da_f.nome.rpartition(".")[0]
+    fratelli = sorted((f for f in da_mod.funzioni.values()
+                       if f.nome.rpartition(".")[0] == genitore and f.inizio), key=lambda f: f.inizio)
+    posizione = next(i for i, f in enumerate(fratelli) if f.nome == da_f.nome)
+    vuote = 1 if genitore else 2
+    righe = list(a_mod.righe)
+
+    def presente(f):
+        g = a_mod.funzioni.get(f.nome)
+        return g if g is not None and g.inizio else None
+
+    for f in reversed(fratelli[:posizione]):
+        g = presente(f)
+        if g is not None:
+            spazio = 0 if g.tipo == da_f.tipo == "costante" else vuote
+            testo = sposta_rientro(testo, da_f.rientro, g.rientro)
+            return righe[:g.fine] + [""] * spazio + testo + righe[g.fine:]
+    for f in fratelli[posizione + 1:]:
+        g = presente(f)
+        if g is not None:
+            spazio = 0 if g.tipo == da_f.tipo == "costante" else vuote
+            testo = sposta_rientro(testo, da_f.rientro, g.rientro)
+            return righe[:g.inizio - 1] + testo + [""] * spazio + righe[g.inizio - 1:]
+    if genitore:
+        classe = a_mod.funzioni.get(genitore)
+        if classe is None or not classe.inizio:
+            raise ErroreModifica(f"nel file di destinazione non c'è la classe '{genitore}': "
+                                 f"copia prima la classe")
+        return righe[:classe.fine] + [""] + testo + righe[classe.fine:]
+    while righe and not righe[-1].strip():
+        righe.pop()
+    return righe + ([""] * vuote if righe else []) + sposta_rientro(testo, da_f.rientro, "")
+
+
+def elimina_entita(mod, f):
+    controlla_aggiornato(mod)
+    righe = mod.righe[:f.inizio - 1] + mod.righe[f.fine:]
+    massimo = 1 if "." in f.nome else 2
+    a = b = f.inizio - 1
+    while a > 0 and not righe[a - 1].strip():
+        a -= 1
+    while b < len(righe) and not righe[b].strip():
+        b += 1
+    if b - a > massimo:
+        del righe[a + massimo:b]
+    return righe
+
+
+def errore_sintassi(righe, percorso="<file>"):
+    """Il messaggio dell'errore di sintassi che avrebbe il file con queste righe, o None."""
+    try:
+        ast.parse("\n".join(righe), filename=percorso)
+    except SyntaxError as e:
+        return f"riga {e.lineno}: {e.msg}"
+    return None
+
+
+def salva_copia(percorso):
+    """Copia di sicurezza in .confronta_backup/ accanto al file, con data e ora."""
+    cartella = os.path.join(os.path.dirname(os.path.abspath(percorso)), ".confronta_backup")
+    os.makedirs(cartella, exist_ok=True)
+    base = f"{os.path.basename(percorso)}.{time.strftime('%Y%m%d-%H%M%S')}"
+    destinazione, n = os.path.join(cartella, base + ".bak"), 1
+    while os.path.exists(destinazione):
+        n += 1
+        destinazione = os.path.join(cartella, f"{base}-{n}.bak")
+    shutil.copy2(percorso, destinazione)
+    return destinazione
+
+
+def scrivi_modulo(mod, righe):
+    """Salva le righe nel file del modulo (stessa codifica e stessi a capo). Restituisce la copia."""
+    copia = salva_copia(mod.percorso)
+    testo = mod.a_capo.join(righe) + (mod.a_capo if mod.finale_a_capo and righe else "")
+    with open(mod.percorso, "w", encoding=mod.codifica, newline="") as f:
+        f.write(testo)
+    return copia
+
+
+def entita_alla_riga(mod, riga):
+    """La funzione o il metodo più interno che contiene la riga (o None)."""
+    candidati = [f for f in mod.funzioni.values()
+                 if f.inizio and f.inizio <= riga <= f.fine and f.tipo != "modulo"]
+    return min(candidati, key=lambda f: f.fine - f.inizio, default=None)
+
+
+def trova_voce(rapporto, percorso, nome):
+    percorso = os.path.normcase(os.path.abspath(percorso))
+    for conf in rapporto.confronti:
+        for mod in (conf.nuovo, conf.vecchio):
+            if mod is not None and os.path.normcase(mod.percorso) == percorso:
+                for v in conf.voci:
+                    if (v.nuova or v.vecchia).nome == nome:
+                        return conf, v
+    return None, None
+
+
+# ---------------------------------------------------------------- esecuzione del programma
+
+RIGA_TRACEBACK = re.compile(r'File "(?P<file>[^"]+)", line (?P<riga>\d+)(?:, in (?P<funzione>[^\s]+))?')
+RIGA_ERRORE = re.compile(r"^(?:[\w.]+(?:Error|Exception|Warning|Exit|Interrupt)|[\w.]+Error)\b.*")
+
+
+@dataclass
+class Esecuzione:
+    quale: str            # "nuovo" o "vecchio"
+    comando: str
+    cartella: str
+    codice: object        # codice di uscita, None se fermata
+    uscita: str
+    durata: float
+    spiegazione: list = field(default_factory=list)
+
+
+def prepara_comando(comando, file=None):
+    """{file} diventa il file scelto; 'python' diventa questo Python se non si trova."""
+    if file:
+        comando = comando.replace("{file}", f'"{file}"')
+    primo = comando.split(" ", 1)[0]
+    if primo in ("python", "python3", "py") and not shutil.which(primo):
+        comando = f'"{sys.executable}"' + comando[len(primo):]
+    return comando
+
+
+def avvia(comando, cartella):
+    """Avvia il comando e restituisce il processo, con l'uscita (stdout+stderr) leggibile."""
+    ambiente = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    extra = {} if os.name == "nt" else {"start_new_session": True}
+    return subprocess.Popen(comando, shell=True, cwd=cartella, env=ambiente,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, **extra)
+
+
+def ferma(processo):
+    """Ferma il programma avviato e quelli che ha avviato lui."""
+    if processo.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(processo.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            import signal
+            os.killpg(processo.pid, signal.SIGKILL)
+    except OSError:
+        processo.kill()
+
+
+def esegui(comando, cartella, quale="nuovo", timeout=None):
+    inizio = time.time()
+    processo = avvia(comando, cartella)
+    try:
+        dati, _ = processo.communicate(timeout=timeout)
+        codice = processo.returncode
+    except subprocess.TimeoutExpired:
+        ferma(processo)
+        dati, _ = processo.communicate()
+        codice = None
+        dati += f"\n[fermato dopo {timeout} secondi]\n".encode()
+    return Esecuzione(quale, comando, cartella, codice, dati.decode("utf-8", "replace"),
+                      time.time() - inizio)
+
+
+def spiega_esecuzione(es, rapporto):
+    """Righe di spiegazione: che errore è, in quale file e funzione, e se quella è cambiata."""
+    if es.codice == 0:
+        return ["finito senza errori (codice di uscita 0)"]
+    righe = []
+    if es.codice is None:
+        righe.append("fermato prima della fine")
+    else:
+        righe.append(f"finito con errore (codice di uscita {es.codice})")
+    errore = next((r.strip() for r in reversed(es.uscita.splitlines())
+                   if RIGA_ERRORE.match(r.strip())), None)
+    if errore:
+        righe.append(f"errore: {errore}")
+    passi = [(m.group("file"), int(m.group("riga")), m.group("funzione") or "")
+             for m in RIGA_TRACEBACK.finditer(es.uscita)]
+    moduli = {os.path.normcase(m.percorso): m for m in rapporto.indice.values()}
+    for conf in rapporto.confronti:
+        for m in (conf.vecchio, conf.nuovo):
+            if m is not None:
+                moduli.setdefault(os.path.normcase(m.percorso), m)
+    nostri = []
+    for file, riga, funzione in passi:
+        completo = os.path.normcase(os.path.abspath(os.path.join(es.cartella, file)))
+        if completo in moduli:
+            nostri.append((moduli[completo], riga, funzione))
+    if not passi:
+        return righe
+    if not nostri:
+        righe.append("l'errore è avvenuto fuori dai file del progetto (in una libreria)")
+        return righe
+    for posizione, (mod, riga, funzione) in enumerate(reversed(nostri)):
+        f = entita_alla_riga(mod, riga)
+        stato = ""
+        if f is not None:
+            _, voce = trova_voce(rapporto, mod.percorso, f.nome)
+            if voce is not None and voce.stato != "uguale":
+                stato = f" — {STATI[voce.stato][1].lower()} rispetto al vecchio"
+        nome = f"'{f.nome}'" if f else \
+            "codice fuori dalle funzioni" if funzione == "<module>" else f"'{funzione}'"
+        testo_riga = mod.righe[riga - 1].strip() if 0 < riga <= len(mod.righe) else ""
+        prefisso = "è successo in" if posizione == 0 else "chiamato da"
+        righe.append(f"{prefisso} {os.path.relpath(mod.percorso)}:{riga}, {nome}{stato}: {testo_riga}")
+        if posizione >= 4:
+            break
+    return righe
 
 
 # ---------------------------------------------------------------- testo per il terminale
@@ -880,10 +1377,12 @@ STATI = {
     "descrizione": ("≈", "descrizione cambiata", "36"),
     "modificata": ("~", "codice cambiato", "33"),
     "firma": ("!", "FIRMA CAMBIATA", "35;1"),
+    "valore": ("!", "VALORE CAMBIATO", "35;1"),
     "aggiunta": ("+", "aggiunta", "32"),
     "rimossa": ("-", "RIMOSSA", "31;1"),
 }
 PLURALI = {"aggiunta": "aggiunte", "rimossa": "rimosse", "firma": "con firma cambiata",
+           "valore": "costanti con valore cambiato",
            "modificata": "con codice cambiato", "descrizione": "con descrizione cambiata"}
 COLORI_GRAVITA = {ERRORE: "31;1", ATTENZIONE: "33;1", VERIFICARE: "36"}
 
@@ -923,9 +1422,9 @@ def testo(rapporto, colori=False, diff=False, solo_differenze=False):
             riga_v = v.vecchia.riga if v.vecchia else "-"
             riga_n = v.nuova.riga if v.nuova else "-"
             firma = firma_breve(f) if f.tipo != "classe" else f.firma
-            if v.stato == "firma":
-                firma = f"{firma_breve(v.vecchia)}  →  {firma_breve(v.nuova)}"
-            tipo = {"classe": "class ", "metodo": "", "funzione": "def "}[f.tipo]
+            if v.stato in ("firma", "valore"):
+                firma = cambio_firma(v)
+            tipo = TIPI[f.tipo]
             righe.append(f"{rientro}{c(colore, simbolo + ' ' + etichetta.ljust(20))} "
                          f"{tipo}{c('1', f.nome_breve)}{firma}   [righe {riga_v}→{riga_n}]")
             descr = f.descrizione or "(nessuna descrizione)"
@@ -935,10 +1434,22 @@ def testo(rapporto, colori=False, diff=False, solo_differenze=False):
             righe.append(f"{rientro}{' ' * 23}{c('2', descr)}")
             if v.nota:
                 righe.append(f"{rientro}{' ' * 23}{c('33', '→ ' + v.nota)}")
-            if diff and v.stato in ("modificata", "firma"):
+            if diff and v.stato in ("modificata", "firma", "valore"):
                 for d in diff_funzione(v.vecchia, v.nuova):
                     colore_d = "32" if d.startswith("+") else "31" if d.startswith("-") else "2"
                     righe.append(f"{rientro}{' ' * 25}{c(colore_d, d)}")
+    for es in rapporto.esecuzioni:
+        righe += ["", c("1", "=" * 78),
+                  c("1", f"ESECUZIONE ({es.quale}): {es.comando}   [cartella {es.cartella}, "
+                         f"{es.durata:.1f} s]"), c("1", "=" * 78)]
+        uscita = es.uscita.rstrip().splitlines()
+        if len(uscita) > 30:
+            righe.append(c("2", f"... ({len(uscita) - 30} righe prima non mostrate)"))
+        righe += ["  " + r for r in uscita[-30:]]
+        colore = "32;1" if es.codice == 0 else "31;1"
+        righe.append("")
+        for i, r in enumerate(es.spiegazione):
+            righe.append(c(colore if i == 0 else "1", "→ " + r))
     righe += ["", c("1", "=" * 78)]
     errori = sum(1 for p in rapporto.problemi if p.gravita == ERRORE)
     righe.append(c("1", f"PROBLEMI TROVATI  ({errori} errori, {len(rapporto.problemi) - errori} "
@@ -951,6 +1462,15 @@ def testo(rapporto, colori=False, diff=False, solo_differenze=False):
         righe.append(f"{c(COLORI_GRAVITA[p.gravita], p.gravita.ljust(13))} {p.file}:{p.riga}")
         righe.append(f"{' ' * 14}{p.messaggio}")
     return "\n".join(righe)
+
+
+TIPI = {"classe": "class ", "metodo": "", "funzione": "def ", "costante": "", "modulo": ""}
+
+
+def cambio_firma(v):
+    if v.stato == "valore":
+        return f"{v.vecchia.firma}  →  {v.nuova.firma[3:]}"
+    return f"{firma_breve(v.vecchia)}  →  {firma_breve(v.nuova)}"
 
 
 def diff_funzione(vecchia, nuova):
@@ -998,6 +1518,13 @@ def html_rapporto(rapporto):
         parti.append("</table>")
     else:
         parti.append("<p class='ok'>Nessun problema trovato.</p>")
+    for es in rapporto.esecuzioni:
+        parti.append(f"<h2>Esecuzione ({e(es.quale)}): <code>{e(es.comando)}</code></h2>"
+                     f"<p class='riepilogo'>Cartella <code>{e(es.cartella)}</code>, "
+                     f"{es.durata:.1f} s</p><ul>"
+                     + "".join(f"<li>{e(r)}</li>" for r in es.spiegazione)
+                     + f"</ul><details><summary>uscita del programma</summary><pre>"
+                       f"{e(es.uscita[-20000:])}</pre></details>")
     parti.append("<p><label><input type='checkbox' id='solo' onchange=\"document.body.classList"
                  ".toggle('nascondi',this.checked)\"> mostra solo le differenze</label></p>"
                  "<style>.nascondi .tr-uguale,.nascondi .file-uguale{display:none}</style>")
@@ -1026,9 +1553,9 @@ def html_rapporto(rapporto):
         for v in conf.voci:
             f = v.nuova or v.vecchia
             firma = firma_breve(f) if f.tipo != "classe" else f.firma
-            if v.stato == "firma":
-                firma = f"{firma_breve(v.vecchia)}  →  {firma_breve(v.nuova)}"
-            tipo = {"classe": "class ", "metodo": "", "funzione": "def "}[f.tipo]
+            if v.stato in ("firma", "valore"):
+                firma = cambio_firma(v)
+            tipo = TIPI[f.tipo]
             rientro = 18 * f.nome.count(".")
             descr = e(f.descrizione) if f.descrizione else "<i>(nessuna descrizione)</i>"
             if v.stato == "descrizione":
@@ -1036,7 +1563,7 @@ def html_rapporto(rapporto):
                          f"{e(v.nuova.descrizione or '-')}")
             if v.nota:
                 descr += f"<div class='nota'>→ {e(v.nota)}</div>"
-            if v.stato in ("modificata", "firma"):
+            if v.stato in ("modificata", "firma", "valore"):
                 righe_diff = []
                 for d in diff_funzione(v.vecchia, v.nuova):
                     cl = "p" if d.startswith("+") else "m" if d.startswith("-") else ""
@@ -1057,50 +1584,49 @@ def html_rapporto(rapporto):
 
 # ---------------------------------------------------------------- avvio
 
-def scegli_con_finestre():
-    """Senza argomenti: si scelgono i file con le finestre di dialogo."""
+def cartella_e_file(percorso):
+    """Dove eseguire il comando e che cosa mettere al posto di {file}."""
+    if os.path.isdir(percorso):
+        return os.path.abspath(percorso), None
+    return os.path.dirname(os.path.abspath(percorso)), os.path.abspath(percorso)
+
+
+def esegui_entrambi(rapporto, vecchio, nuovo, comando, timeout=None):
+    """Esegue il nuovo; se fallisce, anche il vecchio, per confrontare."""
+    cartella, file = cartella_e_file(nuovo)
+    es = esegui(prepara_comando(comando, file), cartella, "nuovo", timeout)
+    es.spiegazione = spiega_esecuzione(es, rapporto)
+    rapporto.esecuzioni.append(es)
+    if es.codice != 0 and (os.path.isdir(vecchio) or "{file}" in comando):
+        cartella, file = cartella_e_file(vecchio)
+        ev = esegui(prepara_comando(comando, file), cartella, "vecchio", timeout)
+        ev.spiegazione = spiega_esecuzione(ev, rapporto)
+        rapporto.esecuzioni.append(ev)
+    return rapporto.esecuzioni
+
+
+def apri_finestra(vecchio=None, nuovo=None, comando=None):
     try:
-        import tkinter
-        from tkinter import filedialog, messagebox
-    except ImportError:
-        return None
-    radice = tkinter.Tk()
-    radice.withdraw()
-    file_singoli = messagebox.askyesnocancel(
-        "Confronta Python", "Vuoi confrontare due FILE .py?\n\n"
-        "Sì = due file\nNo = due cartelle (es. vecchia e nuova versione del progetto)")
-    if file_singoli is None:
-        return []
-    tipi = [("Python", "*.py"), ("Tutti i file", "*.*")]
-    if file_singoli:
-        vecchio = filedialog.askopenfilename(title="Scegli il file VECCHIO (quello che funzionava)",
-                                             filetypes=tipi)
-        nuovo = vecchio and filedialog.askopenfilename(title="Scegli il file NUOVO", filetypes=tipi)
-    else:
-        vecchio = filedialog.askdirectory(title="Scegli la cartella VECCHIA (quella che funzionava)")
-        nuovo = vecchio and filedialog.askdirectory(title="Scegli la cartella NUOVA")
-    radice.destroy()
-    if not vecchio or not nuovo:
-        return []
-    destinazione = os.path.join(tempfile.gettempdir(), "confronto_python.html")
-    return [vecchio, nuovo, "--html", destinazione, "--apri"]
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import confronta_gui
+    except ImportError as e:
+        print(__doc__)
+        print(f"La finestra non si può aprire ({e}). Metti confronta_gui.py nella stessa "
+              f"cartella di questo file; su Linux serve anche il pacchetto python3-tk.")
+        return 2
+    return confronta_gui.avvia(vecchio, nuovo, comando)
 
 
 def main(argv=None):
     if argv is None:
         argv = sys.argv[1:]
         if not argv:
-            argv = scegli_con_finestre()
-            if argv is None:
-                print(__doc__)
-                return 2
-            if not argv:
-                return 0
+            return apri_finestra()
     parser = argparse.ArgumentParser(
         description="Confronta due file .py (o due cartelle): funzioni con descrizioni, "
                     "differenze e probabili cause dei guasti.")
-    parser.add_argument("vecchio", help="file o cartella della versione che funzionava")
-    parser.add_argument("nuovo", help="file o cartella della versione nuova")
+    parser.add_argument("vecchio", nargs="?", help="file o cartella della versione che funzionava")
+    parser.add_argument("nuovo", nargs="?", help="file o cartella della versione nuova")
     parser.add_argument("--progetto", help="cartella del progetto in cui cercare chi usa il file nuovo")
     parser.add_argument("--html", metavar="FILE", help="salva anche un rapporto HTML")
     parser.add_argument("--apri", action="store_true", help="apre il rapporto HTML nel browser")
@@ -1108,7 +1634,19 @@ def main(argv=None):
     parser.add_argument("--solo-differenze", action="store_true",
                         help="nasconde funzioni e file rimasti uguali")
     parser.add_argument("--senza-colori", action="store_true", help="testo senza colori")
+    parser.add_argument("--esegui", metavar="COMANDO",
+                        help="esegue il programma (es. \"python main.py\"; {file} = il file "
+                             "confrontato) e spiega dove si ferma; se il nuovo fallisce prova "
+                             "anche il vecchio")
+    parser.add_argument("--timeout", type=float, metavar="SECONDI",
+                        help="ferma il programma eseguito dopo tanti secondi")
+    parser.add_argument("--finestra", action="store_true",
+                        help="apre la finestra per confrontare e spostare le funzioni")
     args = parser.parse_args(argv)
+    if args.finestra:
+        return apri_finestra(args.vecchio, args.nuovo, args.esegui)
+    if not args.vecchio or not args.nuovo:
+        parser.error("servono il vecchio e il nuovo (o nessun argomento, per aprire la finestra)")
 
     for p in (args.vecchio, args.nuovo):
         if not os.path.exists(p):
@@ -1119,6 +1657,9 @@ def main(argv=None):
         rapporto = confronta_cartelle(args.vecchio, args.nuovo)
     else:
         rapporto = confronta_file(args.vecchio, args.nuovo, args.progetto)
+
+    if args.esegui:
+        esegui_entrambi(rapporto, args.vecchio, args.nuovo, args.esegui, args.timeout)
 
     colori = not args.senza_colori and sys.stdout.isatty() and "NO_COLOR" not in os.environ
     if colori and os.name == "nt":
@@ -1134,7 +1675,9 @@ def main(argv=None):
         print(f"\nRapporto HTML: {os.path.abspath(args.html)}")
         if args.apri:
             webbrowser.open("file://" + os.path.abspath(args.html).replace("\\", "/"))
-    return 1 if any(p.gravita == ERRORE for p in rapporto.problemi) else 0
+    errori = any(p.gravita == ERRORE for p in rapporto.problemi)
+    fallito = any(es.quale == "nuovo" and es.codice != 0 for es in rapporto.esecuzioni)
+    return 1 if errori or fallito else 0
 
 
 if __name__ == "__main__":

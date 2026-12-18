@@ -221,5 +221,161 @@ class ConfrontaPyTest(unittest.TestCase):
         self.assertIn("'x' non esiste", prova("f(1, 2, d=3, x=4)"))
 
 
+PDF_V1 = {
+    "main.py": """
+        from pdfapp.config import MAX_IMMAGINI
+        from pdfapp.genera import genera_pdf
+
+        if __name__ == "__main__":
+            print(genera_pdf([f"foto_{i}.jpg" for i in range(MAX_IMMAGINI)]))
+        """,
+    "pdfapp/__init__.py": "",
+    "pdfapp/config.py": "MAX_IMMAGINI = 16  # immagini per pagina\n",
+    "pdfapp/griglia.py": """
+        POSIZIONI = [
+            (0, 0), (1, 0), (2, 0), (3, 0), (0, 1), (1, 1), (2, 1), (3, 1),
+            (0, 2), (1, 2), (2, 2), (3, 2), (0, 3), (1, 3), (2, 3), (3, 3),
+        ]
+
+
+        def posizione(indice):
+            return POSIZIONI[indice]
+        """,
+    "pdfapp/genera.py": """
+        from .config import MAX_IMMAGINI
+        from .griglia import posizione
+
+
+        def genera_pdf(immagini):
+            if len(immagini) > MAX_IMMAGINI:
+                raise ValueError("massimo 16 immagini")
+            return [posizione(i) for i, _ in enumerate(immagini)]
+        """,
+}
+
+
+class ProgrammaPdfTest(unittest.TestCase):
+    """Il limite passa da 16 a 20, ma la griglia ha ancora 16 caselle."""
+
+    def setUp(self):
+        self.cartella = tempfile.TemporaryDirectory()
+        self.v1 = os.path.join(self.cartella.name, "v1")
+        self.v2 = os.path.join(self.cartella.name, "v2")
+        for radice, limite in ((self.v1, "16"), (self.v2, "20")):
+            for nome, testo in PDF_V1.items():
+                percorso = os.path.join(radice, nome)
+                os.makedirs(os.path.dirname(percorso), exist_ok=True)
+                testo = textwrap.dedent(testo)
+                if nome.endswith("config.py"):
+                    testo = testo.replace("16", limite)
+                with open(percorso, "w", encoding="utf-8") as f:
+                    f.write(testo)
+
+    def tearDown(self):
+        self.cartella.cleanup()
+
+    def test_costante_e_numeri_rimasti(self):
+        rapporto = confronta_py.confronta_cartelle(self.v1, self.v2)
+        config = next(c for c in rapporto.confronti if c.nome == "pdfapp/config.py")
+        voce = config.voci[0]
+        self.assertEqual((voce.stato, voce.nuova.nome, voce.nuova.descrizione),
+                         ("valore", "MAX_IMMAGINI", "immagini per pagina"))
+        self.assertEqual(confronta_py.cambio_firma(voce), " = 16  →  20")
+        testo = "\n".join(f"{os.path.basename(p.file)}:{p.riga} {p.messaggio}"
+                          for p in rapporto.problemi)
+        self.assertIn("griglia.py:2 questa lista ha 16 elementi: in 'MAX_IMMAGINI' 16 è diventato 20",
+                      testo)
+        self.assertIn("genera.py:8 un testo contiene '16'", testo)
+
+    def test_esegue_e_spiega_dove_si_ferma(self):
+        rapporto = confronta_py.confronta_cartelle(self.v1, self.v2)
+        comando = f'"{sys.executable}" main.py'
+        nuovo, vecchio = confronta_py.esegui_entrambi(rapporto, self.v1, self.v2, comando, timeout=60)
+        self.assertEqual(nuovo.quale, "nuovo")
+        self.assertNotEqual(nuovo.codice, 0)
+        spiegazione = "\n".join(nuovo.spiegazione)
+        self.assertIn("IndexError: list index out of range", spiegazione)
+        self.assertRegex(spiegazione, r"è successo in .*griglia\.py:9, 'posizione'")
+        self.assertRegex(spiegazione, r"chiamato da .*genera\.py:9, 'genera_pdf'")
+        self.assertEqual(vecchio.codice, 0)
+        self.assertEqual(vecchio.spiegazione, ["finito senza errori (codice di uscita 0)"])
+
+
+class ModificheTest(unittest.TestCase):
+    def setUp(self):
+        self.cartella = tempfile.TemporaryDirectory()
+        self.vecchio = os.path.join(self.cartella.name, "vecchio.py")
+        self.nuovo = os.path.join(self.cartella.name, "nuovo.py")
+        with open(self.vecchio, "w", encoding="utf-8") as f:
+            f.write(textwrap.dedent(VECCHIO))
+        with open(self.nuovo, "w", encoding="utf-8", newline="\r\n") as f:   # file di Windows
+            f.write(textwrap.dedent(NUOVO))
+
+    def tearDown(self):
+        self.cartella.cleanup()
+
+    def analisi(self):
+        v = confronta_py.analizza(self.vecchio, "calcoli")
+        n = confronta_py.analizza(self.nuovo, "calcoli")
+        return v, n
+
+    def test_rimette_una_funzione_al_suo_posto(self):
+        v, n = self.analisi()
+        righe = confronta_py.inserisci_entita(v, v.funzioni["converti"], n)
+        testo = "\n".join(righe)
+        self.assertIn('    return sum(valori) / len(valori)\n\n\n# Da mg/dL a mmol/L\n'
+                      'def converti(valore):\n    return valore / 18.0\n\n\n# Da mg/dL a mmol/L\n'
+                      'def converti_mmol', testo)
+        copia = confronta_py.scrivi_modulo(n, righe)
+        self.assertTrue(os.path.exists(copia))
+        with open(self.nuovo, "rb") as f:
+            dati = f.read()
+        self.assertIn(b"def converti(valore):\r\n", dati)          # a capo di Windows rispettati
+        self.assertNotIn(b"\n", dati.replace(b"\r\n", b""))
+        self.assertEqual(confronta_py.analizza(self.nuovo, "calcoli").funzioni["converti"].riga, 11)
+
+    def test_rimette_un_metodo_nella_classe(self):
+        v, n = self.analisi()
+        righe = confronta_py.inserisci_entita(v, v.funzioni["Lettore._grezzo"], n)
+        self.assertEqual(righe[-5:], ["    def leggi(self):", "        return self._valore_grezzo()",
+                                      "", "    def _grezzo(self):", "        return 100"])
+
+    def test_copia_un_blocco_nei_due_versi(self):
+        v, n = self.analisi()
+        fv, fn = v.funzioni["tendenza"], n.funzioni["tendenza"]
+        mod, righe = confronta_py.applica_blocco(v, fv, n, fn, 0, "nuovo")
+        self.assertIs(mod, n)   # le due righe cambiate sono un solo blocco
+        self.assertEqual(righe[fn.inizio - 1:fn.fine],
+                         ["def tendenza(a, b):", '    return "su" if b > a else "giu"'])
+        self.assertEqual(righe[fn.fine:], n.righe[fn.fine:])
+        mod, righe = confronta_py.applica_blocco(v, fv, n, fn, 0, "vecchio")
+        self.assertIs(mod, v)
+        self.assertEqual(righe[fv.inizio - 1:fv.fine],
+                         ["def tendenza(a, b, margine):",
+                          '    return "su" if b > a + margine else "giu"'])
+        with self.assertRaises(confronta_py.ErroreModifica):
+            confronta_py.applica_blocco(v, fv, n, fn, 1, "nuovo")
+
+    def test_sostituisci_ed_elimina(self):
+        v, n = self.analisi()
+        righe = confronta_py.sostituisci_entita(v, v.funzioni["Lettore.__init__"], n,
+                                                n.funzioni["Lettore.__init__"])
+        self.assertIn("    def __init__(self, porta):", righe)
+        self.assertNotIn("    def __init__(self, porta, velocita):", righe)
+        primo = n.funzioni["riassunto"]
+        righe = confronta_py.elimina_entita(n, primo)
+        testo = "\n".join(righe)
+        self.assertEqual(testo.count("def riassunto"), 1)
+        self.assertNotIn("\n\n\n\n", testo)
+        self.assertIsNone(confronta_py.errore_sintassi(righe))
+
+    def test_file_cambiato_nel_frattempo(self):
+        v, n = self.analisi()
+        with open(self.nuovo, "a", encoding="utf-8") as f:
+            f.write("X = 1\n")
+        with self.assertRaises(confronta_py.ErroreModifica):
+            confronta_py.inserisci_entita(v, v.funzioni["converti"], n)
+
+
 if __name__ == "__main__":
     unittest.main()

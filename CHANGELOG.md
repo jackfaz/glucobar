@@ -4,6 +4,13 @@ All notable changes to GlucoBar are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **Position on the taskbar**: when a new icon appears next to the clock and the notification
+  area grows, the value now always moves with it. Sometimes it stayed where it was, on top of
+  the icons, until the area changed size again.
+
 ## [0.12.2] - 2026-11-14
 
 ### Changed

@@ -554,6 +554,10 @@ class TaskbarView:
             self.root.geometry(geometry)
             if self.hit:
                 self.hit.geometry(geometry)
+            # Tk sposta la finestra solo più tardi, quando è libero. Se prima raise_now() cambia
+            # l'ordine delle finestre, Tk rilegge la posizione vecchia e lo spostamento si perde:
+            # il valore restava sopra le icone quando l'area di notifica si allargava
+            self.root.update_idletasks()
             self.last_geometry = geometry
             log(f"barra={geo['bar']} bordo={edge} icone={tray} -> valore in {geometry}")
             self._checks = 0   # ricontrolla subito dove è finita davvero
